@@ -70,6 +70,12 @@ equal are left to the client. With an empty `groups` list nothing is sent. `alph
 `none` send no sort order of their own, so the client decides.
 There is no per-viewer order for real players.
 
+With `by = "%myplugin_level%"` (and `descending`) the players of a group, or of all players with
+`alphabetical`, are ranked by a number from a placeholder before the client falls back to the
+name. Players without a number are last in their group, and no value can move a player out of its
+group. The value is read at the same 100 tick interval as groups and permissions. The exact rules
+for numbers and the resolution are in [CONFIG.md](CONFIG.md#second-sort-key-by).
+
 ## Hiding
 
 Players with `hide.permission` (default `soulshale-simpletablist.hidden`, empty turns it off) are

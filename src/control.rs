@@ -34,6 +34,15 @@ pub struct Info {
     /// Packets avoided because nothing changed, and packets sent, since start.
     pub skipped: u64,
     pub sent: u64,
+    /// `general.language`: `en`, `de` or `auto`.
+    pub language: String,
+    /// `general.fallback_language`.
+    pub fallback_language: String,
+    /// For a player who runs `/stab info` with `auto`: `de`, `en` or empty when the client
+    /// language is unknown. `None` when no line is shown (not `auto`, or not a player).
+    pub detected_language: Option<String>,
+    /// `sorting.by` (the second sort key) or empty.
+    pub sort_by: String,
 }
 
 pub trait Control: Send + Sync + 'static {
@@ -53,6 +62,15 @@ pub trait Control: Send + Sync + 'static {
     /// The names of all animations.
     fn animation_names(&self) -> Vec<String>;
     fn info(&self) -> Info;
-    /// `en` or `de`.
+    /// `en`, `de` or `auto`: the configured mode.
     fn language(&self) -> String;
+    /// The language (`en` or `de`) for the messages to one sender: `None` is the console or a
+    /// command block. The default is the configured language, which is right for `en` and `de`.
+    fn language_for(&self, _player: Option<Uuid>) -> String {
+        self.language()
+    }
+    /// The language detected from the client of a player, `None` when it is not known.
+    fn detected_language(&self, _player: Uuid) -> Option<String> {
+        None
+    }
 }

@@ -48,7 +48,8 @@ Unknown tokens stay literal. Player-controlled values (`{player}`, `{display}`) 
 | --- | --- | --- | --- |
 | `update_ticks` | `5` | 1 to 200 | Ticks between renders (20 ticks = 1 second). Lower is smoother and costs more. |
 | `placeholders` | `true` | | Resolve placeholders from other plugins. |
-| `language` | `"en"` | `en`, `de` | Language of the plugin's own messages. Anything else warns. |
+| `language` | `"en"` | `en`, `de`, `auto` | Language of the plugin's own messages (the `/stab` replies). `auto` picks it from the client language of the player who runs the command: every `de_*` locale (`de_de`, `de_at`, `de_ch`) gets German, everything else English. Anything else warns and gives English. |
+| `fallback_language` | `"en"` | `en`, `de` | The language `auto` uses for the console, command blocks and players whose client language is not known (yet). Ignored when `language` is `en` or `de`. Anything else warns and gives English. |
 
 ```toml
 [general]
@@ -137,12 +138,41 @@ owner = "<red><bold>OWNER</bold> {player}"
 | --- | --- | --- |
 | `mode` | `"groups"` | `groups` (by `groups` order, then name), `alphabetical`, `none` (the game's order). |
 | `groups` | `[]` | The first group is shown on top. Groups not listed come last. |
+| `by` | `""` | Optional second sort key: a placeholder such as `%myplugin_level%` (or text with placeholders, at most 256 bytes) that resolves to a number per player. Empty = off. |
+| `descending` | `true` | With `by`: higher numbers first. `false` puts lower numbers first. |
 
 ```toml
 [sorting]
 mode = "groups"
 groups = ["owner", "admin", "mod", "default"]
 ```
+
+### Second sort key (`by`)
+
+With `by` set, players are ordered by group first (as before), then by the number `by` resolves
+to, then by name (the client orders equal values by name). `by` works with `mode = "groups"` and
+`mode = "alphabetical"` (then the number orders all players); with `mode = "none"` it is ignored
+(the validator warns). It is resolved per player through the installed placeholder provider and
+read together with groups and permissions, so a change shows up within about 100 ticks (5 s), or
+at once after `/stab refresh` or a reload. The order is sent again only when it changed.
+
+What counts as a number (everything else, including an unresolved placeholder, sorts last in the
+group): optional `+` or `-`, digits, optional `.` and digits (`5`, `-3`, `2.5`, `.5`). Legacy color
+codes (`&a`, `§a`, `&#rrggbb`) and surrounding spaces are ignored. Not numbers: empty text,
+`1,234` (no thousands separators or decimal commas), `1e3`, `NaN`, `inf`, `0x10`, `5 lvl`, and
+text over 64 bytes. If no provider is installed (or `general.placeholders` is off) nobody has a
+number and the plain group order applies.
+
+Resolution: a Minecraft list order is one 32-bit number, so the groups share it as equal bands:
+`W = 2,000,000,000 / (listed groups + 1)`. Inside a band the value is rounded to a whole number
+and clamped to `-H..=H` with `H = (W - 2) / 2`; every whole number in that range has its own
+place, values beyond it tie at the end (then the name decides), and a value can never move a
+player into another group. With 3 listed groups `H` is about 250 million; with the maximum of 256
+listed groups it is about 3.9 million. Fractions are rounded (use a scaled placeholder such as
+a value times 100 if you need decimals). Players stay at or below `100000`, so custom lines with
+a higher `order` still sit above everybody. Note that the bands are wide with `by`: a custom line
+that should sit between two groups needs an order in the gap (for the first group `100000 - W`),
+not the 1000-step positions used without `by`.
 
 ## `[hide]`
 

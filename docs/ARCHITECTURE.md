@@ -115,7 +115,9 @@ cannot run into the next.
 The list name: when the rendered name format is just the player's own name (plain or escaped),
 the plugin sends an empty list name instead, which resets the entry to the server's own look
 (team colors). The sort order is `0` and nothing is sent when `sorting.mode = "groups"` has an
-empty `groups` list.
+empty `groups` list and `sorting.by` is empty. With `sorting.by` the number is resolved in phase 1
+next to the groups (`sender::read_sort_value`, cached in `Slow` for 100 ticks) and
+`select::sort_order` lays the orders out in equal bands per group (see `select.rs`).
 
 ### First header on join
 

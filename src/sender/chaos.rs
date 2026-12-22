@@ -348,6 +348,7 @@ impl Source for Src {
                 groups: p.groups.clone(),
                 prefix: p.prefix.clone(),
                 suffix: String::new(),
+                sort_value: None,
                 permissions: p
                     .perms
                     .iter()

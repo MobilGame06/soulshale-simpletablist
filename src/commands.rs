@@ -417,7 +417,7 @@ pub fn info_lines(lang: &str, info: &Info) -> Vec<String> {
     } else {
         msg(lang, Msg::Value, &[&info.groups_provider])
     };
-    vec![
+    let mut lines = vec![
         msg(lang, Msg::InfoTitle, &[]),
         plain_field(lang, Msg::LabelVersion, &info.version),
         plain_field(lang, Msg::LabelProfiles, &info.profiles.to_string()),
@@ -455,7 +455,44 @@ pub fn info_lines(lang: &str, info: &Info) -> Vec<String> {
                 &[&info.sent.to_string(), &info.skipped.to_string()],
             ),
         ),
-    ]
+    ];
+    if !info.language.is_empty() {
+        let mode = if info.language == "auto" {
+            msg(
+                lang,
+                Msg::LanguageAuto,
+                &[crate::lang::Lang::name(&info.fallback_language)],
+            )
+        } else {
+            info.language.clone()
+        };
+        lines.push(plain_field(lang, Msg::LabelLanguage, &mode));
+    }
+    if let Some(detected) = &info.detected_language {
+        let value = if detected.is_empty() {
+            msg(
+                lang,
+                Msg::LanguageUnknown,
+                &[crate::lang::Lang::name(&info.fallback_language)],
+            )
+        } else {
+            detected.clone()
+        };
+        lines.push(plain_field(lang, Msg::LabelDetectedLanguage, &value));
+    }
+    if !info.sort_by.is_empty() {
+        let label = if lang.starts_with("de") {
+            "Sortierschlüssel"
+        } else {
+            "Sort key"
+        };
+        lines.push(format!(
+            "{} {}",
+            msg(lang, Msg::FieldLabel, &[label]),
+            msg(lang, Msg::Value, &[&info.sort_by])
+        ));
+    }
+    lines
 }
 
 /// The lines of `/stab animations`.
@@ -500,9 +537,13 @@ struct Cx<'a, 'b> {
 
 impl<'a, 'b> Cx<'a, 'b> {
     fn new<T: Control>(t: &T, inv: &'a Invocation<'b>) -> Self {
+        let player = match inv.sender() {
+            Sender::Player(uuid) => Some(uuid),
+            _ => None,
+        };
         Self {
             inv,
-            lang: t.language(),
+            lang: t.language_for(player),
         }
     }
 
@@ -561,7 +602,13 @@ fn reload<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
 
 fn info<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
     let cx = Cx::new(t, inv);
-    cx.lines(&info_lines(&cx.lang, &t.info()))?;
+    let mut info = t.info();
+    if info.language == "auto"
+        && let Sender::Player(uuid) = inv.sender()
+    {
+        info.detected_language = Some(t.detected_language(uuid).unwrap_or_default());
+    }
+    cx.lines(&info_lines(&cx.lang, &info))?;
     Ok(1)
 }
 
@@ -1085,6 +1132,7 @@ mod tests {
             pass_micros: 250,
             skipped: 90,
             sent: 10,
+            ..Info::default()
         }
     }
 
@@ -1141,6 +1189,29 @@ mod tests {
         };
         let lines = info_lines("en", &info);
         assert!(lines.iter().any(|l| l.contains("\\<red>x")));
+    }
+
+    #[test]
+    fn info_shows_the_sort_key_only_when_set() {
+        let plain = info_lines("en", &sample_info());
+        assert!(!plain.iter().any(|l| l.contains("Sort key")));
+        let info = Info {
+            sort_by: "%my_level%".to_owned(),
+            ..sample_info()
+        };
+        let text = crate::markup::strip(&info_lines("en", &info).join("\n"));
+        assert!(text.contains("Sort key: %my_level%"), "{text}");
+        let de = crate::markup::strip(&info_lines("de", &info).join("\n"));
+        assert!(de.contains("Sortierschlüssel: %my_level%"), "{de}");
+        let escaped = Info {
+            sort_by: "<red>x".to_owned(),
+            ..sample_info()
+        };
+        assert!(
+            info_lines("en", &escaped)
+                .iter()
+                .any(|l| l.contains("\\<red>x"))
+        );
     }
 
     #[test]
@@ -1349,5 +1420,115 @@ mod tests {
     fn a_player_without_a_profile_is_told_so() {
         let lines = profile_lines("en", &[("Steve".to_owned(), None)]);
         assert!(markup::strip(&lines[1]).contains("sees no tab list profile"));
+    }
+
+    // Language modes.
+
+    #[test]
+    fn every_handler_takes_its_language_from_the_sender() {
+        let src = include_str!("commands.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(
+            !code.contains("t.language()"),
+            "messages must use language_for(sender)"
+        );
+        assert!(code.contains("t.language_for(player)"));
+        let handlers: Vec<&str> = code
+            .split("\nfn ")
+            .skip(1)
+            .filter(|f| f.contains("<T: Control>(t: &T, inv: &Invocation<'_>)"))
+            .collect();
+        assert!(handlers.len() >= 8, "found {}", handlers.len());
+        for h in handlers {
+            let end = h.find("\n}\n").unwrap_or(h.len());
+            assert!(
+                h[..end].contains("Cx::new(t, inv)"),
+                "a handler skips Cx: {}",
+                &h[..30]
+            );
+        }
+    }
+
+    #[test]
+    fn info_shows_the_language_mode_and_the_detected_language() {
+        let mut info = sample_info();
+        assert_eq!(info_lines("en", &info).len(), 13, "no language fields set");
+        info.language = "de".to_owned();
+        let text = crate::markup::strip(&info_lines("en", &info).join("\n"));
+        assert!(text.contains("Language: de"), "{text}");
+        assert!(!text.contains("Your language"));
+        info.language = "auto".to_owned();
+        info.fallback_language = "de".to_owned();
+        info.detected_language = Some("en".to_owned());
+        let text = crate::markup::strip(&info_lines("en", &info).join("\n"));
+        assert!(text.contains("Language: auto (fallback de)"), "{text}");
+        assert!(text.contains("Your language: en"), "{text}");
+        info.detected_language = Some(String::new());
+        let text = crate::markup::strip(&info_lines("de", &info).join("\n"));
+        assert!(text.contains("Sprache: auto (Ersatz de)"), "{text}");
+        assert!(
+            text.contains("Deine Sprache: unbekannt (nutzt de)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn language_for_defaults_to_the_configured_language() {
+        let d = Dummy;
+        assert_eq!(d.language_for(None), "en");
+        assert_eq!(d.detected_language(Uuid::from_u128(1)), None);
+    }
+
+    #[test]
+    fn auto_gives_each_sender_their_own_language() {
+        struct Auto;
+        impl Control for Auto {
+            fn reload(&self) -> Result<ReloadReport, Vec<String>> {
+                Ok(ReloadReport::default())
+            }
+            fn refresh_all(&self) {}
+            fn toggle(&self, _: Uuid) -> bool {
+                true
+            }
+            fn preview(&self, _: Uuid, _: &str, _: u32) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn profile_of(&self, _: Uuid) -> Option<String> {
+                None
+            }
+            fn profile_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn animation_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn info(&self) -> Info {
+                Info::default()
+            }
+            fn language(&self) -> String {
+                "auto".to_owned()
+            }
+            fn language_for(&self, player: Option<Uuid>) -> String {
+                match player {
+                    Some(p) if p.to_u128() == 1 => "de".to_owned(),
+                    Some(_) => "en".to_owned(),
+                    None => "en".to_owned(),
+                }
+            }
+        }
+        let a = Auto;
+        let de = msg(
+            &a.language_for(Some(Uuid::from_u128(1))),
+            Msg::Refreshed,
+            &[],
+        );
+        let en = msg(
+            &a.language_for(Some(Uuid::from_u128(2))),
+            Msg::Refreshed,
+            &[],
+        );
+        let console = msg(&a.language_for(None), Msg::Refreshed, &[]);
+        assert_ne!(de, en);
+        assert_eq!(en, console);
     }
 }

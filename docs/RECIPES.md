@@ -222,6 +222,24 @@ footer = ["", "<aqua>{anim:news}", ""]
 second). The window cuts the text per character, so keep tokens out of the scrolled text (see
 [TEXT-SYNTAX.md](TEXT-SYNTAX.md#tokens-inside-animation-text)).
 
+## 7b. Rank players by a level inside their group
+
+Needs a plugin that provides a numeric placeholder (here `%myplugin_level%`). Within each group the
+highest level is on top; players without a number are last; equal levels are sorted by name. Set
+`descending = false` for lowest first.
+
+```toml
+[sorting]
+mode = "groups"
+groups = ["owner", "admin", "mod", "default"]
+by = "%myplugin_level%"
+descending = true
+```
+
+Without `groups` and with `mode = "alphabetical"` the level orders all players. Updates show within
+about 100 ticks. Check `/stab info` (it shows the sort key). Custom lines with an `order` that sit
+between groups need the wider layout described in [CONFIG.md](CONFIG.md#second-sort-key-by).
+
 ## 8. Section header lines inside the list
 
 Custom entries are fake players that take a row. Their `order` is compared with the order of real

@@ -372,7 +372,9 @@ at start. `<path>` is a path such as `tab[1].header[0]` (the index counts from 0
 | `<path>: unknown key (ignored)`, `unknown key `<path>`` | A key the plugin does not know, for example a typo. Fix the spelling |
 | `<path>: N is outside A..=B, clamped to C` | A number was out of range (`update_ticks` 1..=200, `interval` 1..=1200, `width` 1..=256) and was set to the nearest allowed value |
 | `general.update_ticks: N is outside 1..=200 (will be clamped)` | The same, seen by the validation for a config built in code |
-| `general.language: "x" is not "en" or "de"` | Only `en` and `de` exist. Commands still use English for other values (`de_DE` and `de-AT` are read as German by the commands but still warn) |
+| `general.language: "x" is not "en", "de" or "auto"` | Only `en`, `de` and `auto` exist. Commands use English for other values (`de_DE` and `de-AT` are read as German by the commands but still warn) |
+| `general.fallback_language: "x" is not "en" or "de"` | Only `en` and `de` can be the fallback of `auto`; anything else gives English |
+| `language = "auto"` shows English to a German player | The server has not reported the client language yet, or the client is not set to German. Run `/stab info`: the `Your language` line shows what was detected (`unknown` means the fallback is used). The language is read when the client sends its settings at join and again whenever the player changes it |
 | `<path>: unknown animation {anim:x}` | A text refers to an animation that is not defined. It stays literal |
 | `animations.x: refers to itself through {anim:..}, the cycle is cut` | An animation uses itself, directly or through others. The inner reference renders as nothing |
 | `animations.x: type "frames" needs a non-empty `frames` list` | A `frames` animation without frames renders nothing |

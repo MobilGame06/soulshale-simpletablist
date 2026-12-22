@@ -8,6 +8,9 @@
 update_ticks = 2
 placeholders = true
 language = "en"
+# Use the client language of the player who runs a command instead (de_* gets German):
+# language = "auto"
+# fallback_language = "en"   # for the console and unknown client languages
 
 [animations.title]
 type = "gradient"

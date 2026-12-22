@@ -91,6 +91,7 @@ impl Source for Crowd {
             prefix: if p.is_multiple_of(4) { "&c[A] " } else { "" }.into(),
             suffix: String::new(),
             permissions: perms,
+            sort_value: None,
         }
     }
     fn resolve(&self, player: Option<u128>, text: &str) -> String {
@@ -274,6 +275,16 @@ fn bench_showcase_100_players() {
             let (ms, writes) = measure(SHOWCASE, 100, step, wobble);
             println!(
                 "showcase, 100 players, {label}, pings {}: {ms:.2} ms per pass ({writes:.0} writes/pass)",
+                if wobble { "change" } else { "stable" }
+            );
+        }
+    }
+    let by = SHOWCASE.replace("# by = ", "by = ");
+    for (label, toml) in [("showcase", SHOWCASE), ("showcase with sorting.by", &by)] {
+        for wobble in [false, true] {
+            let (ms, writes) = measure(toml, 100, 3, wobble);
+            println!(
+                "{label}, 100 players, pings {}: {ms:.3} ms per pass ({writes:.0} writes/pass)",
                 if wobble { "change" } else { "stable" }
             );
         }

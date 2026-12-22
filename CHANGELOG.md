@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `general.language = "auto"` picks `en` or `de` for the command messages from the client
+  language of the player who runs the command (`de_*` is German, everything else English), and
+  `general.fallback_language` (`en` or `de`) is used for the console and unknown client
+  languages. `/stab info` shows the setting and the detected language (#1).
+- `sorting.by` and `sorting.descending`: an optional second sort key from a placeholder (for
+  example `%myplugin_level%`), applied after the group and before the name. Numbers are ranked
+  higher first (or lower first with `descending = false`), values that are not numbers sort last
+  in their group, and the group order is never broken. Works with `mode = "groups"` and
+  `"alphabetical"`, is read at the same 100 tick interval as groups and permissions, and is shown
+  in `/stab info`. See [docs/CONFIG.md](docs/CONFIG.md#sorting) (#2).
+
 ## [1.0.0] - 2026-12-22
 
 First release (1.0.0), built against Soulshale `0.1.0-beta.35` for Minecraft `26.4.1`, plugin API

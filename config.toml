@@ -20,8 +20,11 @@
 update_ticks = 5
 # Resolve placeholders from other plugins (needs a placeholder provider).
 placeholders = true
-# Language of the plugin's own messages: "en" or "de".
+# Language of the plugin's own messages: "en", "de" or "auto" (the client language of the
+# player who runs the command: German clients get "de", all others "en").
 language = "en"
+# What "auto" uses for the console and for unknown client languages: "en" or "de".
+fallback_language = "en"
 
 # ----------------------------------------------------------------------------
 #  Animations - use them anywhere as {anim:name}

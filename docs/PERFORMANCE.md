@@ -157,6 +157,18 @@ placeholders out of lines that animate. Rendering is not skipped for players who
 change: a host placeholder can change without the plugin noticing, so the result of a text with a
 placeholder is always rendered again.
 
+### `sorting.by`
+
+`sorting.by` costs one host placeholder resolution per player every 100 ticks (it is read with the
+groups and cached with them), plus a few integer operations per pass. In the benchmark the
+showcase with `by = "%player_level%"` takes about 6.2 ms per pass with stable pings and 6.9 ms with
+changing pings, against 6.4 and 6.8 ms without it (within measurement noise: the work is one
+resolve per player per 100 ticks). A
+changed number sends one `set_list_order` packet for that player, only when the resulting order
+changed; the 2000 packet cap of a pass applies as for every other packet. The trade-off of the
+band layout (resolution against the number of listed groups) is explained in
+[CONFIG.md](CONFIG.md#second-sort-key-by).
+
 ## Reading `/stab info`
 
 | Line | Meaning |

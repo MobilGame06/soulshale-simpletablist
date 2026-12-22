@@ -41,7 +41,8 @@ plugin Simple Tablist. The feature set was used as a guide for what a tab list p
 - **Tabs per condition.** A header and footer per world, group, permission or game mode. The best
   matching tab wins.
 - **Name formats.** Prefix and suffix in the list, a format per group, a format per tab.
-- **Sorting.** By group order, alphabetical, or the game's own order.
+- **Sorting.** By group order, alphabetical, or the game's own order, optionally ranked inside each
+  group by a number from any placeholder (`by = "%myplugin_level%"`).
 - **Hiding.** Players with a permission are not listed for other players (the list entry only).
 - **Custom lines.** Extra entries in the list (fake players) with their own order, latency and
   skin.
@@ -51,7 +52,7 @@ plugin Simple Tablist. The feature set was used as a guide for what a tab list p
   settings stay.
 - **Low overhead.** One global task renders all players. A packet is sent only when the rendered
   text changed.
-- **Languages.** The plugin's own messages are available in English and German.
+- **Languages.** The plugin's own messages are available in English and German (`language = "auto"` follows each player's game language).
 
 ## Text syntax
 

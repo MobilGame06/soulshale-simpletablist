@@ -300,6 +300,17 @@ pub fn register(load: &mut Load<Tab, Concurrent>, core: &Arc<Core>) -> Result<()
         schedule_pass(&this.core, JOIN_DELAY_TICKS, true);
         Ok(())
     })?;
+    // The client language: sent with the client options at join and when the player changes it.
+    load.on::<event::PlayerClientOptions>()
+        .handle(|this, _, e| {
+            this.core.locales.set(e.player().to_u128(), e.locale());
+            Ok(())
+        })?;
+    load.on::<event::PlayerLocaleChange>()
+        .handle(|this, _, e| {
+            this.core.locales.set(e.player().to_u128(), e.locale());
+            Ok(())
+        })?;
     load.on::<event::PlayerLeave>().handle(|this, _, e| {
         this.core.forget(e.player().to_u128());
         Ok(())

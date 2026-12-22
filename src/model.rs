@@ -36,8 +36,11 @@ pub struct General {
     pub update_ticks: u32,
     /// Resolve `%ns_params%` / `{ns_params}` through the host's placeholder service.
     pub placeholders: bool,
-    /// Language of the plugin's own messages: `en` or `de`.
+    /// Language of the plugin's own messages: `en`, `de` or `auto` (the client language of
+    /// the player who runs the command).
     pub language: String,
+    /// The language `auto` uses for the console and for unknown client languages: `en` or `de`.
+    pub fallback_language: String,
 }
 
 impl Default for General {
@@ -46,6 +49,7 @@ impl Default for General {
             update_ticks: 5,
             placeholders: true,
             language: "en".into(),
+            fallback_language: "en".into(),
         }
     }
 }
@@ -138,12 +142,29 @@ pub enum SortMode {
     Alphabetical,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Sorting {
     pub mode: SortMode,
     /// Group names, the first is shown on top. Groups not listed come last.
     pub groups: Vec<String>,
+    /// Optional second sort key: a placeholder text such as `%myplugin_level%` that resolves
+    /// to a number per player. Applied after the group and before the name. Empty = off.
+    pub by: String,
+    /// With `by`: higher numbers first (`true`, the default) or lower numbers first.
+    /// Players whose value is not a number are always last in their group.
+    pub descending: bool,
+}
+
+impl Default for Sorting {
+    fn default() -> Self {
+        Self {
+            mode: SortMode::default(),
+            groups: Vec::new(),
+            by: String::new(),
+            descending: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -227,6 +248,8 @@ pub const MAX_LINES: usize = 40;
 pub const MAX_LINE_BYTES: usize = 1024;
 /// At most this many items in any other list (frames, colors, conditions, groups).
 pub const MAX_LIST: usize = 256;
+/// The longest `sorting.by` text in bytes.
+pub const MAX_SORT_BY_BYTES: usize = 256;
 /// Config files larger than this many bytes are refused.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Longest fake profile name (a Minecraft profile name).
@@ -394,7 +417,12 @@ pub fn parse(text: &str) -> Result<Config, Vec<String>> {
         if let Some(t) = v.as_table() {
             note_unknown(
                 t,
-                &["update_ticks", "placeholders", "language"],
+                &[
+                    "update_ticks",
+                    "placeholders",
+                    "language",
+                    "fallback_language",
+                ],
                 "general",
                 &mut unknown,
             );
@@ -409,7 +437,12 @@ pub fn parse(text: &str) -> Result<Config, Vec<String>> {
     }
     if let Some(v) = root.get("sorting") {
         if let Some(t) = v.as_table() {
-            note_unknown(t, &["mode", "groups"], "sorting", &mut unknown);
+            note_unknown(
+                t,
+                &["mode", "groups", "by", "descending"],
+                "sorting",
+                &mut unknown,
+            );
         }
         cfg.sorting = section(v, "sorting", &mut errors);
     }
@@ -532,6 +565,12 @@ fn check_limits(cfg: &Config, errors: &mut Vec<String>) {
     check_list(cfg.tab.len(), "tab", MAX_PROFILES, errors);
     check_list(cfg.entries.len(), "entries", MAX_ENTRIES, errors);
     check_list(cfg.sorting.groups.len(), "sorting.groups", MAX_LIST, errors);
+    if cfg.sorting.by.len() > MAX_SORT_BY_BYTES {
+        errors.push(format!(
+            "sorting.by: {} bytes is longer than {MAX_SORT_BY_BYTES} bytes",
+            cfg.sorting.by.len()
+        ));
+    }
     check_list(cfg.names.groups.len(), "names.groups", MAX_LIST, errors);
     check_text(&cfg.names.format, "names.format", errors);
     for (g, f) in &cfg.names.groups {
@@ -674,6 +713,47 @@ fn valid_mode(m: &str) -> bool {
     GAME_MODES.contains(&m.trim().to_ascii_lowercase().as_str())
 }
 
+/// Warnings about `sorting.by`.
+fn validate_sort_by(cfg: &Config, w: &mut Vec<String>) {
+    let by = &cfg.sorting.by;
+    if by.is_empty() {
+        return;
+    }
+    if by.trim().is_empty() {
+        w.push("sorting.by: is blank, no second sort key is used".to_string());
+        return;
+    }
+    if !has_placeholder(by) {
+        w.push(format!(
+            "sorting.by: \"{by}\" contains no placeholder such as %plugin_value%, \
+             every player gets the same value"
+        ));
+    }
+    if cfg.sorting.mode == SortMode::None {
+        w.push("sorting.by: has no effect with mode = \"none\"".to_string());
+    }
+    if !cfg.general.placeholders {
+        w.push(
+            "sorting.by: general.placeholders is off, the value is never read and nobody \
+             has a number"
+                .to_string(),
+        );
+    }
+}
+
+/// Whether the text has a `%name%` or `{name}` placeholder.
+fn has_placeholder(text: &str) -> bool {
+    let pct = text
+        .match_indices('%')
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[1] > w[0] + 1);
+    pct || text
+        .find('{')
+        .is_some_and(|i| text[i..].find('}').is_some_and(|j| j > 1))
+}
+
 /// Soft problems that do not stop the plugin: it works, but the config is probably wrong.
 pub fn validate(cfg: &Config) -> Vec<String> {
     let mut w: Vec<String> = Vec::new();
@@ -687,12 +767,20 @@ pub fn validate(cfg: &Config) -> Vec<String> {
             cfg.general.update_ticks
         ));
     }
-    if !matches!(cfg.general.language.as_str(), "en" | "de") {
+    if !matches!(cfg.general.language.as_str(), "en" | "de" | "auto") {
         w.push(format!(
-            "general.language: \"{}\" is not \"en\" or \"de\"",
+            "general.language: \"{}\" is not \"en\", \"de\" or \"auto\"",
             cfg.general.language
         ));
     }
+    if !matches!(cfg.general.fallback_language.as_str(), "en" | "de") {
+        w.push(format!(
+            "general.fallback_language: \"{}\" is not \"en\" or \"de\"",
+            cfg.general.fallback_language
+        ));
+    }
+
+    validate_sort_by(cfg, &mut w);
 
     // Animation references everywhere in text.
     let mut texts: Vec<(String, &str)> = vec![("names.format".into(), &cfg.names.format)];
@@ -1295,6 +1383,27 @@ text = "{anim:n8}"
     }
 
     #[test]
+    fn auto_language_and_fallback() {
+        assert!(warns("[general]\nlanguage=\"auto\"\n").is_empty());
+        assert!(warns("[general]\nlanguage=\"auto\"\nfallback_language=\"de\"\n").is_empty());
+        for bad in ["fr", "auto", "", "DE"] {
+            let w = warns(&format!("[general]\nfallback_language=\"{bad}\"\n"));
+            assert!(has(&w, "general.fallback_language"));
+        }
+        let cfg = parse("[general]\nlanguage=\"auto\"\n").unwrap();
+        assert_eq!(cfg.general.fallback_language, "en");
+        assert!(parse("[general]\nfallback_language=3\n").is_err());
+        let cfg = parse("[general]\nfallback_langauge=\"de\"\n").unwrap();
+        assert!(
+            cfg.unknown_keys
+                .iter()
+                .any(|k| k.contains("fallback_langauge"))
+        );
+        let cfg = parse("[general]\nfallback_language=\"de\"\n").unwrap();
+        assert!(cfg.unknown_keys.is_empty());
+    }
+
+    #[test]
     fn limit_animations() {
         let make = |n: usize| -> String {
             (0..n)
@@ -1523,5 +1632,59 @@ profiles = ["n"]
     #[test]
     fn validate_default_struct_is_clean() {
         assert!(validate(&Config::default()).is_empty());
+    }
+
+    #[test]
+    fn sorting_by_defaults_to_off_and_descending() {
+        let c = ok("");
+        assert_eq!(c.sorting.by, "");
+        assert!(c.sorting.descending);
+        assert!(warns("").is_empty());
+    }
+
+    #[test]
+    fn sorting_by_is_parsed() {
+        let c = ok("[sorting]\nby = \"%myplugin_level%\"\ndescending = false\n");
+        assert_eq!(c.sorting.by, "%myplugin_level%");
+        assert!(!c.sorting.descending);
+        assert!(c.unknown_keys.is_empty(), "{:?}", c.unknown_keys);
+        assert!(validate(&c).is_empty());
+    }
+
+    #[test]
+    fn sorting_by_wrong_types_are_errors() {
+        assert!(err("[sorting]\nby = 5\n")[0].starts_with("sorting.by:"));
+        assert!(err("[sorting]\ndescending = \"yes\"\n")[0].starts_with("sorting.descending:"));
+    }
+
+    #[test]
+    fn sorting_by_too_long_is_an_error() {
+        let long = format!("[sorting]\nby = \"%{}%\"\n", "a".repeat(300));
+        assert!(has(&err(&long), "sorting.by"));
+        let max = format!("[sorting]\nby = \"%{}%\"\n", "a".repeat(250));
+        assert!(parse(&max).is_ok());
+    }
+
+    #[test]
+    fn sorting_by_warnings() {
+        assert!(has(&warns("[sorting]\nby = \"   \"\n"), "blank"));
+        assert!(has(&warns("[sorting]\nby = \"12\"\n"), "no placeholder"));
+        assert!(has(&warns("[sorting]\nby = \"%%\"\n"), "no placeholder"));
+        assert!(has(
+            &warns("[sorting]\nmode = \"none\"\nby = \"%a_b%\"\n"),
+            "mode"
+        ));
+        assert!(has(
+            &warns("[general]\nplaceholders = false\n[sorting]\nby = \"%a_b%\"\n"),
+            "general.placeholders"
+        ));
+        assert!(warns("[sorting]\nby = \"{level}\"\n").is_empty());
+        assert!(warns("[sorting]\nby = \"  %a_b%\"\n").is_empty());
+    }
+
+    #[test]
+    fn sorting_unknown_keys_still_found() {
+        let c = ok("[sorting]\nby = \"%a_b%\"\nbuy = 1\n");
+        assert!(c.unknown_keys.iter().any(|k| k == "sorting.buy"));
     }
 }

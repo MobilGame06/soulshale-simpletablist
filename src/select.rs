@@ -12,13 +12,25 @@
 //! "use 1000000 to be on top"): a custom entry with an order above `100_000` is placed above
 //! every real player, an entry with a lower one between or below them. Real players with the
 //! mode `none` or `alphabetical` all get `0`.
+//!
+//! # Second sort key (`sorting.by`)
+//!
+//! With `sorting.by` set, the order is laid out in bands of equal width `W` instead (every
+//! player stays at or below `100_000`, so custom entries above it still sit above everyone):
+//! band `i` (the `i`-th listed group, the last band is everything unlisted) holds the orders
+//! `100_000 - i * W - (W - 1) ..= 100_000 - i * W`. `W` is `SORT_BUDGET / (bands)` (at most
+//! about 7.8 million with 256 listed groups, 2 billion without groups), so the bands never
+//! overlap and no value can move a player into another group. Inside a band the numbers
+//! `-H..=H` (`H = (W - 2) / 2`, the value rounded to an integer and clamped) take one slot
+//! each, and players without a number take the last slot. The client orders equal values by
+//! name. [`parse_sort_value`] defines what counts as a number.
 
 use std::collections::HashSet;
 
 use crate::model::{Config, CustomEntry, Profile, SortMode};
 
 /// What the server knows about one player at the moment a tab list is built.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerFacts {
     pub name: String,
     pub world: String,
@@ -28,6 +40,8 @@ pub struct PlayerFacts {
     pub groups: Vec<String>,
     /// The permissions of [`needed_permissions`] the player has.
     pub permissions: HashSet<String>,
+    /// The number `sorting.by` resolved to; `None` when it is not a number (or `by` is off).
+    pub sort_value: Option<f64>,
 }
 
 const TOP_ORDER: i64 = 100_000;
@@ -112,8 +126,98 @@ pub fn name_format<'a>(cfg: &'a Config, profile: Option<&'a Profile>, p: &Player
     &cfg.names.format
 }
 
+/// The orders available below [`TOP_ORDER`] when `sorting.by` is set; they are shared by the
+/// bands. Stays far inside `i32` (`100_000 - 2_000_000_000` is above `i32::MIN`).
+const SORT_BUDGET: i64 = 2_000_000_000;
+
+/// The longest text [`parse_sort_value`] looks at (in bytes, after removing colors).
+const MAX_NUMBER_BYTES: usize = 64;
+
+/// Removes legacy color and format codes: `§` plus any one character (so `§x§r§r§g§g§b§b`
+/// goes too), `&x` for `0-9a-fk-or` or `x` (any case) and `&#rrggbb`.
+fn strip_legacy(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '§' {
+            // `§` plus one code character; a lone `§` at the end is dropped.
+            it.next();
+        } else if c == '&' {
+            match it.peek().copied() {
+                Some('#') => {
+                    let mut look = it.clone();
+                    look.next();
+                    let hex: Vec<char> = look.by_ref().take(6).collect();
+                    if hex.len() == 6 && hex.iter().all(char::is_ascii_hexdigit) {
+                        it = look;
+                    } else {
+                        out.push(c);
+                    }
+                }
+                Some(n) if matches!(n.to_ascii_lowercase(), '0'..='9' | 'a'..='f' | 'k'..='o' | 'r' | 'x') =>
+                {
+                    it.next();
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Reads the text a placeholder resolved to as a number for `sorting.by`.
+///
+/// Accepted: after removing `§x` / `&x` / `&#rrggbb` color codes and surrounding whitespace,
+/// an optional `+` or `-`, digits with an optional `.` and digits (`5`, `-3`, `+2.5`, `.5`,
+/// `7.`). Not accepted (`None`, sorts last): empty text, thousands separators and decimal
+/// commas (`1,234`), exponents (`1e3`), `NaN`, `inf`, hex numbers, units (`5 lvl`), text
+/// longer than 64 bytes and anything that does not fit a finite `f64`. An unresolved
+/// placeholder (`%x_y%`) is therefore not a number.
+pub fn parse_sort_value(text: &str) -> Option<f64> {
+    if text.len() > 4 * MAX_NUMBER_BYTES {
+        return None;
+    }
+    let cleaned = strip_legacy(text);
+    let t = cleaned.trim();
+    if t.is_empty() || t.len() > MAX_NUMBER_BYTES {
+        return None;
+    }
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    let digits_only = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits_only(int) || !digits_only(frac) {
+        return None;
+    }
+    let v: f64 = t.parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
+/// Number of bands (listed groups plus the unlisted one) and the width of each, in orders.
+fn band_layout(cfg: &Config) -> (usize, i64) {
+    let listed = cfg.sorting.groups.len().min(INDEX_CAP);
+    let bands = match cfg.sorting.mode {
+        SortMode::Groups => listed + 1,
+        _ => 1,
+    };
+    (bands, SORT_BUDGET / bands as i64)
+}
+
+/// The width of one group band when `sorting.by` is used (see the module docs), and so the
+/// number of distinct values: integers in `-H..=H` with `H = (width - 2) / 2` are told apart.
+pub fn band_width(cfg: &Config) -> i64 {
+    band_layout(cfg).1
+}
+
 /// The value the client sorts by (higher first); equal values are ordered by name by the client.
 pub fn sort_order(cfg: &Config, p: &PlayerFacts) -> i32 {
+    if !cfg.sorting.by.trim().is_empty() && cfg.sorting.mode != SortMode::None {
+        return banded_order(cfg, p);
+    }
     match cfg.sorting.mode {
         SortMode::None | SortMode::Alphabetical => 0,
         SortMode::Groups => {
@@ -128,6 +232,35 @@ pub fn sort_order(cfg: &Config, p: &PlayerFacts) -> i32 {
             v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
         }
     }
+}
+
+/// [`sort_order`] with the second key: group band first, then the value inside the band.
+fn banded_order(cfg: &Config, p: &PlayerFacts) -> i32 {
+    let (bands, width) = band_layout(cfg);
+    let band = match cfg.sorting.mode {
+        SortMode::Groups => {
+            let list = &cfg.sorting.groups;
+            list.iter()
+                .position(|s| contains_ci(&p.groups, s))
+                .map_or(bands - 1, |i| i.min(bands - 1))
+        }
+        _ => 0,
+    };
+    let top = TOP_ORDER - band as i64 * width;
+    // `d` is the distance below the top of the band; the last slot is for non-numbers.
+    let half = (width - 2) / 2;
+    let d = match p.sort_value.filter(|v| v.is_finite()) {
+        Some(v) => {
+            let c = (v.round().clamp(-(half as f64), half as f64)) as i64;
+            if cfg.sorting.descending {
+                half - c
+            } else {
+                c + half
+            }
+        }
+        None => width - 1,
+    };
+    (top - d).clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 /// Whether the player is not listed for others.
@@ -214,6 +347,7 @@ mod tests {
             game_mode: mode.into(),
             groups: groups.iter().map(|s| s.to_string()).collect(),
             permissions: perms.iter().map(|s| s.to_string()).collect(),
+            sort_value: None,
         }
     }
 
@@ -448,6 +582,7 @@ mod tests {
             sorting: Sorting {
                 mode,
                 groups: s(groups),
+                ..Sorting::default()
             },
             ..Config::default()
         }
@@ -516,6 +651,7 @@ mod tests {
             sorting: Sorting {
                 mode: SortMode::Groups,
                 groups: names.clone(),
+                ..Sorting::default()
             },
             ..Config::default()
         };
@@ -905,5 +1041,394 @@ mod tests {
         t.worlds = s(&["  World_Nether "]);
         let cfg = cfg_with(vec![t]);
         assert!(pick_profile(&cfg, &facts("world_nether", "survival", &[], &[])).is_some());
+    }
+
+    // ---- sorting.by ----
+
+    fn by_cfg(mode: SortMode, groups: &[&str], descending: bool) -> Config {
+        Config {
+            sorting: Sorting {
+                mode,
+                groups: s(groups),
+                by: "%x_level%".into(),
+                descending,
+            },
+            ..Config::default()
+        }
+    }
+
+    fn valued(groups: &[&str], v: Option<f64>) -> PlayerFacts {
+        PlayerFacts {
+            sort_value: v,
+            ..facts("w", "survival", groups, &[])
+        }
+    }
+
+    #[test]
+    fn parse_accepts_plain_numbers() {
+        let table: &[(&str, f64)] = &[
+            ("5", 5.0),
+            ("0", 0.0),
+            ("-3", -3.0),
+            ("+2", 2.0),
+            ("2.5", 2.5),
+            ("-0.25", -0.25),
+            (".5", 0.5),
+            ("7.", 7.0),
+            ("  42  ", 42.0),
+            ("\t10\n", 10.0),
+            ("007", 7.0),
+            ("&a12", 12.0),
+            ("&c&l99", 99.0),
+            ("§a§l5", 5.0),
+            ("&#ff00aa77", 77.0),
+            ("§x§f§f§0§0§a§a8", 8.0),
+            ("&A3&R", 3.0),
+            ("12&r", 12.0),
+        ];
+        for (text, want) in table {
+            assert_eq!(parse_sort_value(text), Some(*want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_everything_else() {
+        for text in [
+            "",
+            " ",
+            "abc",
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "Infinity",
+            "1,234",
+            "1.234,5",
+            "1e3",
+            "1E3",
+            "0x10",
+            "5 lvl",
+            "--1",
+            "+-1",
+            "1.2.3",
+            ".",
+            "-",
+            "+.",
+            "1 2",
+            "١٢",
+            "%x_level%",
+            "§",
+            "&",
+            "&#12",
+            "1_000",
+            "\u{0}",
+        ] {
+            assert_eq!(parse_sort_value(text), None, "{text:?}");
+        }
+        assert_eq!(parse_sort_value(&"9".repeat(65)), None);
+        assert_eq!(parse_sort_value(&"9".repeat(1000)), None);
+        assert!(parse_sort_value(&"9".repeat(64)).is_some());
+    }
+
+    #[test]
+    fn parse_never_panics_on_odd_input() {
+        for text in ["é", "§é", "&é", "&#éééééé", "\u{1F600}", "5\u{1F600}", "&#"] {
+            let _ = parse_sort_value(text);
+        }
+    }
+
+    #[test]
+    fn by_off_keeps_the_old_layout_exactly() {
+        let cfg = sorted_cfg(SortMode::Groups, &["owner", "admin"]);
+        assert_eq!(sort_order(&cfg, &valued(&["owner"], Some(5.0))), 100_000);
+        assert_eq!(sort_order(&cfg, &valued(&["admin"], Some(5.0))), 99_000);
+        assert_eq!(sort_order(&cfg, &valued(&[], None)), 98_000);
+        let mut blank = cfg.clone();
+        blank.sorting.by = "   ".into();
+        assert_eq!(sort_order(&blank, &valued(&["admin"], Some(5.0))), 99_000);
+    }
+
+    #[test]
+    fn by_descending_puts_higher_first() {
+        let cfg = by_cfg(SortMode::Groups, &["a"], true);
+        let hi = sort_order(&cfg, &valued(&["a"], Some(10.0)));
+        let lo = sort_order(&cfg, &valued(&["a"], Some(3.0)));
+        assert_eq!(hi - lo, 7);
+    }
+
+    #[test]
+    fn by_ascending_puts_lower_first() {
+        let cfg = by_cfg(SortMode::Groups, &["a"], false);
+        let hi = sort_order(&cfg, &valued(&["a"], Some(10.0)));
+        let lo = sort_order(&cfg, &valued(&["a"], Some(3.0)));
+        assert_eq!(lo - hi, 7);
+    }
+
+    #[test]
+    fn by_non_numbers_are_last_in_both_directions() {
+        for desc in [true, false] {
+            let cfg = by_cfg(SortMode::Groups, &["a", "b"], desc);
+            let none = sort_order(&cfg, &valued(&["a"], None));
+            for v in [f64::MAX, f64::MIN, 0.0, -1.0e12, 1.0e12] {
+                assert!(sort_order(&cfg, &valued(&["a"], Some(v))) > none, "{v}");
+            }
+            // And still above the next group's best.
+            assert!(none > sort_order(&cfg, &valued(&["b"], Some(f64::MAX))));
+            assert!(none > sort_order(&cfg, &valued(&["b"], Some(f64::MIN))));
+        }
+    }
+
+    #[test]
+    fn by_nan_and_infinity_count_as_no_number() {
+        let cfg = by_cfg(SortMode::Groups, &["a"], true);
+        let none = sort_order(&cfg, &valued(&["a"], None));
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sort_order(&cfg, &valued(&["a"], Some(v))), none);
+        }
+    }
+
+    #[test]
+    fn by_huge_and_negative_values_are_clamped_inside_the_band() {
+        let cfg = by_cfg(SortMode::Groups, &["a", "b"], true);
+        let top = sort_order(&cfg, &valued(&["a"], Some(1.0e300)));
+        assert_eq!(top, 100_000);
+        let top2 = sort_order(&cfg, &valued(&["a"], Some(f64::MAX)));
+        assert_eq!(top, top2, "clamped values tie");
+        let bottom = sort_order(&cfg, &valued(&["a"], Some(-1.0e300)));
+        let next_band_top = sort_order(&cfg, &valued(&["b"], Some(1.0e300)));
+        assert!(bottom > next_band_top);
+        assert_eq!(
+            bottom - next_band_top,
+            2,
+            "one slot for non-numbers between"
+        );
+    }
+
+    #[test]
+    fn by_ties_give_equal_orders() {
+        let cfg = by_cfg(SortMode::Groups, &["a"], true);
+        let x = sort_order(&cfg, &valued(&["a"], Some(5.0)));
+        assert_eq!(x, sort_order(&cfg, &valued(&["a"], Some(5.0))));
+        // Fractions are rounded to whole numbers.
+        assert_eq!(x, sort_order(&cfg, &valued(&["a"], Some(5.4))));
+        assert_ne!(x, sort_order(&cfg, &valued(&["a"], Some(5.6))));
+    }
+
+    #[test]
+    fn by_players_stay_below_the_custom_entry_line() {
+        for mode in [SortMode::Groups, SortMode::Alphabetical] {
+            for desc in [true, false] {
+                let cfg = by_cfg(mode, &["a", "b", "c"], desc);
+                for v in [None, Some(0.0), Some(f64::MAX), Some(f64::MIN)] {
+                    assert!(sort_order(&cfg, &valued(&["a"], v)) <= 100_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn by_with_mode_alphabetical_orders_all_players_in_one_band() {
+        let cfg = by_cfg(SortMode::Alphabetical, &["ignored"], true);
+        let a = sort_order(&cfg, &valued(&["ignored"], Some(2.0)));
+        let b = sort_order(&cfg, &valued(&[], Some(9.0)));
+        assert!(b > a);
+        let none = sort_order(&cfg, &valued(&[], None));
+        assert!(a > none);
+        assert_eq!(band_width(&cfg), 2_000_000_000);
+    }
+
+    #[test]
+    fn by_with_mode_none_is_ignored() {
+        let cfg = by_cfg(SortMode::None, &[], true);
+        assert_eq!(sort_order(&cfg, &valued(&[], Some(5.0))), 0);
+    }
+
+    #[test]
+    fn by_with_groups_mode_and_no_listed_groups_uses_one_band() {
+        let cfg = by_cfg(SortMode::Groups, &[], true);
+        let a = sort_order(&cfg, &valued(&[], Some(1.0)));
+        let b = sort_order(&cfg, &valued(&["x"], Some(2.0)));
+        assert!(b > a);
+        assert!(b <= 100_000);
+    }
+
+    #[test]
+    fn by_band_layout_resolution_is_documented_exactly() {
+        let names: Vec<String> = (0..256).map(|i| format!("g{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cfg = by_cfg(SortMode::Groups, &refs, true);
+        // 257 bands share two billion orders.
+        assert_eq!(band_width(&cfg), 2_000_000_000 / 257);
+        // Integers up to +-3.8 million are told apart.
+        let a = sort_order(&cfg, &valued(&["g0"], Some(3_000_000.0)));
+        let b = sort_order(&cfg, &valued(&["g0"], Some(3_000_001.0)));
+        assert_eq!(b - a, 1);
+        let few = by_cfg(SortMode::Groups, &["a", "b", "c"], true);
+        assert_eq!(band_width(&few), 500_000_000);
+    }
+
+    #[test]
+    fn by_lowest_order_stays_inside_i32() {
+        let names: Vec<String> = (0..256).map(|i| format!("g{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cfg = by_cfg(SortMode::Groups, &refs, false);
+        let low = sort_order(&cfg, &valued(&[], None));
+        assert!(low > i32::MIN + 1_000_000);
+        let cfg = by_cfg(SortMode::Groups, &[], false);
+        assert!(sort_order(&cfg, &valued(&[], None)) > i32::MIN + 1_000_000);
+    }
+
+    #[test]
+    fn by_best_group_wins_when_a_player_has_several() {
+        let cfg = by_cfg(SortMode::Groups, &["a", "b"], true);
+        let both = sort_order(&cfg, &valued(&["b", "a"], Some(0.0)));
+        let only_a = sort_order(&cfg, &valued(&["a"], Some(0.0)));
+        assert_eq!(both, only_a);
+    }
+
+    /// A small deterministic generator (no extra dependency).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 11
+        }
+    }
+
+    fn random_value(r: &mut Lcg) -> Option<f64> {
+        Some(match r.next() % 9 {
+            0 => return None,
+            1 => f64::NAN,
+            2 => f64::INFINITY,
+            3 => f64::NEG_INFINITY,
+            4 => f64::MAX,
+            5 => f64::MIN,
+            6 => (r.next() % 1000) as f64 - 500.0,
+            7 => ((r.next() as f64) - (r.next() as f64)) * 1.0e6,
+            _ => {
+                (r.next() as f64 / 7.0)
+                    * if r.next().is_multiple_of(2) {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+            }
+        })
+    }
+
+    #[test]
+    fn property_group_order_is_never_violated() {
+        let mut r = Lcg(0x5eed);
+        for round in 0..60 {
+            let n = (r.next() % 40) as usize + 1;
+            let names: Vec<String> = (0..n).map(|i| format!("g{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let desc = round % 2 == 0;
+            let cfg = by_cfg(SortMode::Groups, &refs, desc);
+            let mut seen: Vec<(usize, i32)> = Vec::new();
+            for _ in 0..200 {
+                // Group `n` stands for "not listed".
+                let g = (r.next() % (n as u64 + 1)) as usize;
+                let groups: Vec<&str> = if g < n { vec![refs[g]] } else { vec![] };
+                let o = sort_order(&cfg, &valued(&groups, random_value(&mut r)));
+                assert!(o <= 100_000, "round {round}");
+                seen.push((g, o));
+            }
+            for (ga, oa) in &seen {
+                for (gb, ob) in &seen {
+                    if ga < gb {
+                        assert!(oa > ob, "group {ga} must stay above {gb}: {oa} vs {ob}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn property_values_order_within_a_group() {
+        let mut r = Lcg(42);
+        for desc in [true, false] {
+            let cfg = by_cfg(SortMode::Groups, &["a", "b"], desc);
+            for _ in 0..2000 {
+                let (x, y) = (
+                    (r.next() % 20_001) as f64 - 10_000.0,
+                    (r.next() % 20_001) as f64 - 10_000.0,
+                );
+                let ox = sort_order(&cfg, &valued(&["b"], Some(x)));
+                let oy = sort_order(&cfg, &valued(&["b"], Some(y)));
+                match x.partial_cmp(&y).unwrap() {
+                    std::cmp::Ordering::Equal => assert_eq!(ox, oy),
+                    std::cmp::Ordering::Greater => assert_eq!(ox > oy, desc),
+                    std::cmp::Ordering::Less => assert_eq!(ox < oy, desc),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn showcase_with_the_sort_key_uncommented_is_valid() {
+        let text = include_str!("../examples/showcase.toml").replace("# by = ", "by = ");
+        assert!(text.contains("\nby = "));
+        let cfg = crate::model::parse(&text).expect("parses");
+        assert_eq!(cfg.sorting.by, "%player_level%");
+        assert!(crate::model::validate(&cfg).is_empty());
+    }
+
+    #[test]
+    fn parse_table_signs_and_zero() {
+        for (t, v) in [
+            ("-0", -0.0),
+            ("+0", 0.0),
+            ("0.0", 0.0),
+            ("-.5", -0.5),
+            ("+.5", 0.5),
+        ] {
+            assert_eq!(parse_sort_value(t), Some(v), "{t}");
+        }
+    }
+
+    #[test]
+    fn parse_strips_codes_between_digits_like_text() {
+        assert_eq!(parse_sort_value("&a1&r2"), Some(12.0));
+        assert_eq!(parse_sort_value("&a"), None);
+        assert_eq!(parse_sort_value("&zz5"), None, "unknown code stays text");
+    }
+
+    #[test]
+    fn by_blank_text_is_off() {
+        let mut cfg = by_cfg(SortMode::Groups, &["a"], true);
+        cfg.sorting.by = "  ".into();
+        assert_eq!(sort_order(&cfg, &valued(&["a"], Some(3.0))), 100_000);
+    }
+
+    #[test]
+    fn by_is_case_insensitive_on_groups_like_before() {
+        let cfg = by_cfg(SortMode::Groups, &["Admin"], true);
+        assert_eq!(
+            sort_order(&cfg, &valued(&["admin"], Some(1.0))),
+            sort_order(&cfg, &valued(&["ADMIN"], Some(1.0)))
+        );
+    }
+
+    #[test]
+    fn by_zero_is_the_middle_of_the_band() {
+        let cfg = by_cfg(SortMode::Groups, &["a"], true);
+        let zero = sort_order(&cfg, &valued(&["a"], Some(0.0)));
+        let plus = sort_order(&cfg, &valued(&["a"], Some(1.0)));
+        let minus = sort_order(&cfg, &valued(&["a"], Some(-1.0)));
+        assert_eq!(plus - zero, 1);
+        assert_eq!(zero - minus, 1);
+    }
+
+    #[test]
+    fn by_minus_zero_equals_zero() {
+        let cfg = by_cfg(SortMode::Groups, &["a"], false);
+        assert_eq!(
+            sort_order(&cfg, &valued(&["a"], Some(-0.0))),
+            sort_order(&cfg, &valued(&["a"], Some(0.0)))
+        );
     }
 }

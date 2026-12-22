@@ -133,6 +133,10 @@ messages! {
     LabelPlaceholderProvider => ("Placeholder provider", "Platzhalter-Anbieter"),
     LabelPass => ("Render pass (avg.)", "Durchlauf (Ø)"),
     LabelPackets => ("Packets", "Pakete"),
+    LabelLanguage => ("Language", "Sprache"),
+    LabelDetectedLanguage => ("Your language", "Deine Sprache"),
+    LanguageAuto => ("auto (fallback {})", "auto (Ersatz {})"),
+    LanguageUnknown => ("unknown (using {})", "unbekannt (nutzt {})"),
     OnWord => ("<green>on</green>", "<green>an</green>"),
     OffWord => ("<red>off</red>", "<red>aus</red>"),
     YesWord => ("<green>yes</green>", "<green>ja</green>"),
@@ -217,6 +221,15 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// The code of the language a setting stands for (`en` or `de`; anything else is `en`).
+    #[must_use]
+    pub fn name(code: &str) -> &'static str {
+        match Lang::from_code(code) {
+            Lang::De => "de",
+            Lang::En => "en",
+        }
+    }
+
     /// `de` (any case, also `de_DE` or `de-AT`) is German, everything else English.
     #[must_use]
     pub fn from_code(code: &str) -> Lang {

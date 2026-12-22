@@ -15,6 +15,7 @@ plugin reads from it:
 | `{group}` | The first group of the player (the primary group). |
 | Group formats in `[names.groups]`, `groups` of a `[[tab]]` | The player's groups, primary group first. The first group of the player that has a format wins. Group names compare without case. |
 | Sorting with `[sorting] mode = "groups"` | The position of the player's best group in the `groups` list of `[sorting]`; a group not in the list sorts after all listed ones. |
+| `sorting.by` | Resolved per player through the placeholder provider (any `%plugin_name%` that gives a number, or `{...}` placeholders), read every 100 ticks together with the groups. Without a provider the text stays literal, which is not a number, so nobody is ranked. |
 | `permission` of a `[[tab]]` and `hide.permission` | The server's permission check for the player, which `soulshale-perms` answers. Only the nodes named in the config are asked. |
 
 `{prefix}` and `{suffix}` are inserted as written by the provider: with perms they are raw `&`

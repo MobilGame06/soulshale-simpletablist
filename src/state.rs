@@ -217,6 +217,8 @@ pub struct Core {
     dirty_all: AtomicBool,
     resend: Mutex<HashSet<u128>>,
     left: Mutex<HashSet<u128>>,
+    /// The client language of each online player (for `language = "auto"`).
+    pub locales: crate::locale::LocaleStore,
     pub texts: TextCache,
     pub skins: Arc<SkinStore>,
     pub worlds: Arc<WorldNames>,
@@ -263,6 +265,7 @@ impl Core {
             dirty_all: AtomicBool::new(false),
             resend: Mutex::default(),
             left: Mutex::default(),
+            locales: crate::locale::LocaleStore::new(),
             texts: TextCache::new(TEXT_CACHE_CAP),
             skins: Arc::new(SkinStore::new()),
             worlds: Arc::new(WorldNames::new()),
@@ -390,6 +393,7 @@ impl Core {
         }
         lock(&self.slow).remove(&player);
         lock(&self.previews).remove(&player);
+        self.locales.remove(player);
         lock(&self.disabled).remove(&player);
         lock(&self.dirty).remove(&player);
         lock(&self.resend).remove(&player);
@@ -563,6 +567,10 @@ impl Core {
             pass_micros: self.counters.pass_micros.load(Ordering::Relaxed),
             skipped: self.counters.skipped.load(Ordering::Relaxed),
             sent: self.counters.sent.load(Ordering::Relaxed),
+            language: cfg.general.language.clone(),
+            fallback_language: cfg.general.fallback_language.clone(),
+            detected_language: None,
+            sort_by: cfg.sorting.by.trim().to_string(),
         }
     }
 }
@@ -642,6 +650,21 @@ impl Control for Tab {
 
     fn language(&self) -> String {
         self.core.config().general.language.clone()
+    }
+
+    fn language_for(&self, player: Option<Uuid>) -> String {
+        let cfg = self.core.config();
+        let locale = player.and_then(|p| self.core.locales.get(p.to_u128()));
+        crate::locale::resolve(
+            &cfg.general.language,
+            &cfg.general.fallback_language,
+            locale.as_deref(),
+        )
+    }
+
+    fn detected_language(&self, player: Uuid) -> Option<String> {
+        let locale = self.core.locales.get(player.to_u128());
+        crate::locale::detect(locale.as_deref()).map(str::to_owned)
     }
 }
 

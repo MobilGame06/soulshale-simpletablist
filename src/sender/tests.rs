@@ -105,6 +105,7 @@ struct P {
     groups: Vec<String>,
     prefix: String,
     perms: Vec<String>,
+    level: String,
 }
 
 #[derive(Default)]
@@ -112,6 +113,8 @@ struct FakeSource {
     players: Mutex<Vec<P>>,
     tick: Mutex<Option<u64>>,
     resolves: Mutex<Vec<String>>,
+    /// `%lvl%` stays as it is (no placeholder provider installed).
+    no_provider: Mutex<bool>,
 }
 
 impl FakeSource {
@@ -123,6 +126,7 @@ impl FakeSource {
             groups: Vec::new(),
             prefix: String::new(),
             perms: Vec::new(),
+            level: String::new(),
         });
     }
     fn remove(&self, uuid: u128) {
@@ -171,6 +175,7 @@ impl Source for FakeSource {
                 groups: p.groups.clone(),
                 prefix: p.prefix.clone(),
                 suffix: String::new(),
+                sort_value: None,
                 permissions: p
                     .perms
                     .iter()
@@ -180,8 +185,16 @@ impl Source for FakeSource {
             })
             .unwrap_or_default()
     }
-    fn resolve(&self, _player: Option<u128>, text: &str) -> String {
+    fn resolve(&self, player: Option<u128>, text: &str) -> String {
         lock(&self.resolves).push(text.to_string());
+        let level = lock(&self.players)
+            .iter()
+            .find(|p| Some(p.uuid) == player)
+            .map(|p| p.level.clone());
+        let text = match level {
+            Some(l) if !*lock(&self.no_provider) => text.replace("%lvl%", &l),
+            _ => text.to_string(),
+        };
         text.replace("%x%", "X")
     }
 }
@@ -1768,4 +1781,136 @@ fn the_first_render_waits_for_a_running_pass_and_a_stopped_plugin() {
     h.core.stopped.store(false, Ordering::Release);
     assert!(first(&h, 1));
     assert!(!h.core.running.load(Ordering::Acquire));
+}
+
+fn last_orders(calls: &[Call]) -> std::collections::BTreeMap<u128, i32> {
+    let mut m = std::collections::BTreeMap::new();
+    for c in calls {
+        if let Call::Order(p, o) = c {
+            m.insert(*p, *o);
+        }
+    }
+    m
+}
+
+const BY: &str = "[sorting]\nmode = \"groups\"\ngroups = [\"admin\", \"mod\"]\nby = \"%lvl%\"\n[[tab]]\nname = \"m\"\n";
+
+#[test]
+fn sorting_by_orders_inside_the_group_and_resends_when_the_value_changes() {
+    let h = H::with_players(BY, 3);
+    for (i, lvl) in [(1, "10"), (2, "30"), (3, "20")] {
+        h.src.edit(i, |p| {
+            p.groups = vec!["admin".into()];
+            p.level = lvl.into();
+        });
+    }
+    h.pass();
+    let before = last_orders(&h.calls());
+    let o = before.clone();
+    assert!(o[&2] > o[&3] && o[&3] > o[&1], "{o:?}");
+    assert!(o.values().all(|v| *v <= 100_000));
+    // Unchanged: nothing is sent.
+    h.pass();
+    assert!(h.calls().is_empty());
+    // The value changes; it is read again when the cache expires (100 ticks).
+    h.src.edit(1, |p| p.level = "50".into());
+    h.src.set_tick(50);
+    h.pass();
+    assert!(
+        h.calls().is_empty(),
+        "the old value is cached for 100 ticks"
+    );
+    h.src.set_tick(150);
+    h.pass();
+    let calls = h.calls();
+    assert_eq!(count(&calls, |c| matches!(c, Call::Order(..))), 1);
+    let o = last_orders(&calls);
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[&1], before[&2] + 20, "50 is 20 above 30");
+}
+
+#[test]
+fn sorting_by_never_leaves_the_group_and_puts_non_numbers_last() {
+    let h = H::with_players(BY, 4);
+    h.src.edit(1, |p| {
+        p.groups = vec!["admin".into()];
+        p.level = "-99999999999".into();
+    });
+    h.src.edit(2, |p| {
+        p.groups = vec!["admin".into()];
+        p.level = "abc".into();
+    });
+    h.src.edit(3, |p| {
+        p.groups = vec!["mod".into()];
+        p.level = "99999999999".into();
+    });
+    h.src.edit(4, |p| p.level = "1".into());
+    h.pass();
+    let o = last_orders(&h.calls());
+    assert!(o[&1] > o[&2], "a number beats a non-number: {o:?}");
+    assert!(o[&2] > o[&3], "admin stays above mod: {o:?}");
+    assert!(o[&3] > o[&4], "mod stays above unlisted: {o:?}");
+}
+
+#[test]
+fn sorting_by_without_a_provider_sorts_everybody_equally_last() {
+    let h = H::with_players(BY, 2);
+    // `%lvl%` is not resolved: the literal text is not a number.
+    *lock(&h.src.no_provider) = true;
+    h.src.edit(1, |p| p.level = "5".into());
+    h.pass();
+    let o = last_orders(&h.calls());
+    assert_eq!(o[&1], o[&2]);
+}
+
+#[test]
+fn sorting_by_with_mode_alphabetical_orders_all_players() {
+    let toml = "[sorting]\nmode = \"alphabetical\"\nby = \"%lvl%\"\ndescending = false\n[[tab]]\nname = \"m\"\n";
+    let h = H::with_players(toml, 2);
+    h.src.edit(1, |p| p.level = "9".into());
+    h.src.edit(2, |p| p.level = "3".into());
+    h.pass();
+    let o = last_orders(&h.calls());
+    assert!(o[&2] > o[&1], "lower first: {o:?}");
+}
+
+#[test]
+fn sorting_by_with_placeholders_off_sends_no_number_but_still_an_order() {
+    let toml = "[general]\nplaceholders = false\n[sorting]\nmode = \"groups\"\ngroups = [\"admin\"]\nby = \"%lvl%\"\n[[tab]]\nname = \"m\"\n";
+    let h = H::with_players(toml, 1);
+    h.src.edit(1, |p| p.level = "7".into());
+    h.pass();
+    assert!(
+        lock(&h.src.resolves).iter().all(|t| t != "%lvl%"),
+        "the key is never resolved"
+    );
+}
+
+#[test]
+fn sorting_by_alone_without_listed_groups_still_sends_orders() {
+    let toml = "[sorting]\nby = \"%lvl%\"\n[[tab]]\nname = \"m\"\n";
+    let h = H::with_players(toml, 2);
+    h.src.edit(1, |p| p.level = "1".into());
+    h.src.edit(2, |p| p.level = "2".into());
+    h.pass();
+    let o = last_orders(&h.calls());
+    assert!(o[&2] > o[&1]);
+}
+
+#[test]
+fn a_reload_that_changes_the_sort_key_resends_the_orders() {
+    let h = H::with_players(BY, 2);
+    h.src.edit(1, |p| p.level = "1".into());
+    h.src.edit(2, |p| p.level = "2".into());
+    h.pass();
+    h.calls();
+    h.apply(&BY.replace("%lvl%", "%x%"));
+    h.pass();
+    let o = last_orders(&h.calls());
+    assert_eq!(o.len(), 2);
+    assert_eq!(o[&1], o[&2], "%x% resolves to X, which is no number");
+    h.apply(&BY.replace("by = \"%lvl%\"\n", ""));
+    h.pass();
+    let o = last_orders(&h.calls());
+    assert_eq!(o[&1], 98_000, "the old layout is back without by");
 }

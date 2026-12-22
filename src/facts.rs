@@ -25,7 +25,7 @@ pub struct Fast {
 }
 
 /// What changes rarely (groups, prefix, suffix, permissions) and is cached for a few seconds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Slow {
     /// Primary group first.
     pub groups: Vec<String>,
@@ -33,6 +33,9 @@ pub struct Slow {
     pub suffix: String,
     /// The permissions of `select::needed_permissions` the player has.
     pub permissions: HashSet<String>,
+    /// The number `sorting.by` resolved to (`None`: off, or not a number). Read together with
+    /// the groups, so at the same interval.
+    pub sort_value: Option<f64>,
 }
 
 /// One online player with everything a pass needs about it.
@@ -78,6 +81,7 @@ pub fn assemble(
         game_mode: fast.game_mode.clone(),
         groups: slow.groups.clone(),
         permissions: slow.permissions.clone(),
+        sort_value: slow.sort_value,
     };
     let tf = Facts {
         player: fast.name.clone(),
@@ -462,6 +466,7 @@ impl Source for SdkSource<'_> {
             prefix,
             suffix,
             permissions,
+            sort_value: None,
         }
     }
 
@@ -495,6 +500,7 @@ mod tests {
             prefix: "&c[Admin] ".into(),
             suffix: "&7*".into(),
             permissions: ["a.b".to_string()].into_iter().collect(),
+            sort_value: None,
         }
     }
 
@@ -531,6 +537,16 @@ mod tests {
         assert_eq!(tf.ping, 42);
         assert_eq!(tf.tps, Some(19.9));
         assert_eq!(tf.unix_ms, 1234);
+    }
+
+    #[test]
+    fn assemble_carries_the_sort_value() {
+        let mut slow = slow();
+        slow.sort_value = Some(4.5);
+        let (pf, _) = assemble(&fast(), &slow, &ServerNumbers::default(), 0);
+        assert_eq!(pf.sort_value, Some(4.5));
+        let (pf, _) = assemble(&fast(), &Slow::default(), &ServerNumbers::default(), 0);
+        assert_eq!(pf.sort_value, None);
     }
 
     #[test]

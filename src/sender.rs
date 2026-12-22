@@ -565,7 +565,10 @@ impl Run<'_> {
         // The place in the list.
         // Without listed groups every player would get the same value: send nothing then.
         if !self.core.is_unsupported("set_list_order") {
-            let order = if cfg.sorting.mode == SortMode::Groups && cfg.sorting.groups.is_empty() {
+            let order = if cfg.sorting.mode == SortMode::Groups
+                && cfg.sorting.groups.is_empty()
+                && cfg.sorting.by.trim().is_empty()
+            {
                 0
             } else {
                 select::sort_order(cfg, &p.pf)
@@ -746,6 +749,18 @@ impl Run<'_> {
     }
 }
 
+/// Reads `sorting.by` for one player through the host placeholders. Without `by`, with
+/// placeholders switched off, or without a provider (the text stays as it is) the answer is
+/// `None`, which sorts last.
+pub(crate) fn read_sort_value(src: &dyn Source, cfg: &Config, player: u128) -> Option<f64> {
+    let by = cfg.sorting.by.trim();
+    if by.is_empty() || !cfg.general.placeholders || cfg.sorting.mode == SortMode::None {
+        return None;
+    }
+    let resolved = catch_unwind(AssertUnwindSafe(|| src.resolve(Some(player), by))).ok()?;
+    select::parse_sort_value(&resolved)
+}
+
 /// How long read groups, prefix and permissions are kept: briefly while no group was found (the
 /// groups provider may not have loaded the player yet, or there is none).
 fn slow_ttl(slow: &Slow) -> u64 {
@@ -917,7 +932,8 @@ fn pass_inner(
             let slow = match cached {
                 Some(s) => s,
                 None => {
-                    let s = src.slow(*uuid, &needed);
+                    let mut s = src.slow(*uuid, &needed);
+                    s.sort_value = read_sort_value(src, &cfg, *uuid);
                     lock(&core.slow).insert(*uuid, (s.clone(), srv.tick));
                     s
                 }

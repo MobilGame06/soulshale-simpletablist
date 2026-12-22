@@ -18,6 +18,7 @@ pub mod control;
 pub mod facts;
 pub mod lang;
 pub mod lifecycle;
+pub mod locale;
 pub mod markup;
 pub mod model;
 pub mod select;

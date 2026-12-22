@@ -77,7 +77,7 @@ for texts that changed.
 
 Everything a command prints is escaped: profile names, player names, animation names and every
 warning or error from the config are shown as plain text and cannot open a click or hover
-event. Messages follow `general.language` (`en` or `de`); any other value gives English.
+event. Messages follow `general.language` (`en`, `de` or `auto`); any other value gives English. With `auto` each player gets the language of their game client (`de_*` is German, everything else English); the console uses `general.fallback_language`. `/stab info` shows the setting and, with `auto`, the language detected for you.
 
 ## Permission nodes
 
