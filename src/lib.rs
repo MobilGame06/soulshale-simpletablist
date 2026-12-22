@@ -36,7 +36,14 @@ use crate::state::Tab;
 impl ConcurrentPlugin for Tab {
     fn load(load: &mut Load<Self, Concurrent>) -> Result<Self> {
         // Writes the default file when it does not exist yet.
-        load.config(model::DEFAULT_CONFIG)?;
+        // An invalid or unreadable file must not stop the plugin: the host refuses it here, and
+        // the plugin then runs on the built-in default (see `config_or_default_from`) and
+        // `/stab reload` can read the file again once it is fixed.
+        if let Err(error) = load.config(model::DEFAULT_CONFIG) {
+            soulshale_plugin::warn!(
+                "config.toml was refused by the server ({error}); using the built-in default until it is fixed"
+            );
+        }
         let (config, messages) = lifecycle::config_or_default_from(lifecycle::read_config());
         for message in &messages {
             soulshale_plugin::warn!("{message}");
