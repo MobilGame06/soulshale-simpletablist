@@ -152,4 +152,3 @@ All other scenarios also ended with exit code 0 within 0.5 s (and 0.1 to 0.2 s f
   (there is no counter for hidden players); `Switched off: 0` refers to players who switched the tablist off.
 - The client side (what is really drawn in the TAB list) could not be seen with test bots; the checks
   above rest on server logs, `/stab info`, and `/stab profile`.
-- Scratch files: `scratchpad\live-edge\run.py` (driver) and the per-scenario logs in `scratchpad\live-edge\out`.
