@@ -63,11 +63,70 @@ pub fn render(cfg: &Config, text: &str, facts: &Facts, tick: u64, r: &dyn Resolv
     } else {
         out
     };
-    cap(&mut text, MAX_OUTPUT);
+    cap_clean(&mut text, MAX_OUTPUT);
     let mut result = markup::to_minimessage(&text);
-    cap(&mut result, MAX_OUTPUT);
+    cap_clean(&mut result, MAX_OUTPUT);
     result
 }
+
+/// Cuts `s` to `max` bytes (at a character boundary), then drops a tag or color code the cut
+/// left half written: it would show as literal text.
+fn cap_clean(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    cap(s, max);
+    let tail = s.len().saturating_sub(MAX_TAG_TAIL);
+    let cut = s
+        .char_indices()
+        .rev()
+        .take_while(|(i, _)| *i >= tail)
+        .find(|&(i, c)| match c {
+            '<' => !s[i..].contains('>'),
+            '&' | '\u{a7}' | '{' => partial_code(&s[i..]),
+            _ => false,
+        })
+        .map(|(i, _)| i);
+    if let Some(i) = cut {
+        s.truncate(i);
+    }
+    // A lone trailing backslash would escape nothing and show.
+    if s.ends_with('\\') && !s.ends_with("\\\\") {
+        s.pop();
+    }
+}
+
+/// Whether `t` is the beginning of `&#rrggbb`, `&x&r&r&g&g&b&b` (also with `§`) or `{#rrggbb}`.
+fn partial_code(t: &str) -> bool {
+    let hex = |s: &str| s.chars().all(|c| c.is_ascii_hexdigit());
+    if let Some(r) = t.strip_prefix("{#") {
+        return r.len() < 7 && hex(r);
+    }
+    let Some(r) = t.strip_prefix(['&', '\u{a7}']) else {
+        return false;
+    };
+    if r.is_empty() {
+        return true;
+    }
+    if let Some(r) = r.strip_prefix('#') {
+        return r.len() < 6 && hex(r);
+    }
+    let Some(r) = r.strip_prefix(['x', 'X']) else {
+        return false;
+    };
+    // `&x` then up to six `&d` pairs, the last maybe cut after its prefix.
+    r.chars().count() < 12
+        && r.chars().enumerate().all(|(i, c)| {
+            if i % 2 == 0 {
+                c == '&' || c == '\u{a7}'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// How far from the end a cut tag is looked for.
+const MAX_TAG_TAIL: usize = 64;
 
 fn cap(s: &mut String, max: usize) {
     if s.len() > max {
@@ -145,8 +204,9 @@ impl<'a> Ctx<'a> {
             "mspt" => push_decimal(out, f.mspt),
             "tps" => push_decimal(out, f.tps),
             _ => {
-                if let Some(pattern) = body.strip_prefix("time:") {
-                    format_time(out, f.unix_ms, pattern);
+                if let Some((offset, pattern)) = time_token(body) {
+                    let ms = f.unix_ms.saturating_add(offset * 3_600_000);
+                    format_time(out, ms, pattern);
                     return true;
                 }
                 if let Some(name) = body.strip_prefix("anim:") {
@@ -201,7 +261,27 @@ fn push_decimal(out: &mut String, v: Option<f64>) {
     }
 }
 
-/// Formats `unix_ms` (UTC) with `yyyy MM dd HH mm ss`; everything else is literal.
+/// `time:<pattern>` or `time+2:<pattern>` / `time-5:<pattern>` (a whole-hour offset from UTC,
+/// at most 14): the offset in hours and the pattern.
+fn time_token(body: &str) -> Option<(i64, &str)> {
+    let rest = body.strip_prefix("time")?;
+    if let Some(pattern) = rest.strip_prefix(':') {
+        return Some((0, pattern));
+    }
+    let sign = match rest.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let (num, pattern) = rest.get(1..)?.split_once(':')?;
+    if num.is_empty() || num.len() > 2 || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i64 = num.parse().ok()?;
+    (hours <= 14).then_some((sign * hours, pattern))
+}
+
+/// Formats `unix_ms` (UTC) with `yyyy MM dd HH hh mm ss a`; everything else is literal.
 fn format_time(out: &mut String, unix_ms: i64, pattern: &str) {
     let secs = unix_ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
@@ -218,6 +298,13 @@ fn format_time(out: &mut String, unix_ms: i64, pattern: &str) {
             (2, Some(format!("{d:02}")))
         } else if rest.starts_with("HH") {
             (2, Some(format!("{h:02}")))
+        } else if rest.starts_with("hh") {
+            (
+                2,
+                Some(format!("{:02}", if h % 12 == 0 { 12 } else { h % 12 })),
+            )
+        } else if rest.starts_with('a') {
+            (1, Some(if h < 12 { "AM" } else { "PM" }.to_string()))
         } else if rest.starts_with("mm") {
             (2, Some(format!("{mi:02}")))
         } else if rest.starts_with("ss") {
@@ -357,7 +444,7 @@ mod tests {
 
     #[test]
     fn time_case_sensitive_and_literal() {
-        assert_eq!(r("{time:hh:MM}"), "hh:03");
+        assert_eq!(r("{time:Hh:MM}"), "Hh:03");
         assert_eq!(r("{time:YYYY}"), "YYYY");
         assert_eq!(r("{time:yyy}"), "yyy");
         assert_eq!(r("{time:}"), "");
@@ -811,5 +898,251 @@ mod tests {
         f.max = 0;
         let out = render(&Config::default(), "{online}/{max}", &f, 0, &NoResolver);
         assert!(out.ends_with("/0"));
+    }
+
+    // ---- through the server SDK's real MiniMessage parser ----
+
+    use crate::markup::sdk;
+    use crate::model;
+
+    /// Stands in for the placeholder plugin: a few known placeholders, the rest stays.
+    struct Fake;
+    impl Resolver for Fake {
+        fn resolve(&self, t: &str) -> String {
+            t.replace("%perms_prefix%", "&c&l[Admin] &r&c")
+                .replace("%perms_suffix%", " &7*")
+                .replace("%perms_primary_group_name%", "Admin")
+                .replace("%player_health%", "20.0")
+                .replace("%player_food_level%", "18")
+                .replace("%world_players%", "3")
+                .replace("%server_online%", "7")
+        }
+    }
+
+    const EXAMPLES: [(&str, &str); 7] = [
+        ("config.toml", model::DEFAULT_CONFIG),
+        ("german", include_str!("../examples/german.toml")),
+        ("lobby", include_str!("../examples/lobby.toml")),
+        ("minimal", include_str!("../examples/minimal.toml")),
+        ("modern", include_str!("../examples/modern.toml")),
+        ("staff", include_str!("../examples/staff.toml")),
+        ("survival", include_str!("../examples/survival.toml")),
+    ];
+
+    /// Every text of a config that is rendered for a player.
+    fn texts_of(cfg: &Config) -> Vec<(String, String)> {
+        let mut v = vec![("names.format".to_string(), cfg.names.format.clone())];
+        for (g, f) in &cfg.names.groups {
+            v.push((format!("names.groups.{g}"), f.clone()));
+        }
+        for t in &cfg.tab {
+            for (i, l) in t.header.iter().chain(&t.footer).enumerate() {
+                v.push((format!("tab {} line {i}", t.name), l.clone()));
+            }
+            if !t.name_format.is_empty() {
+                v.push((format!("tab {} name_format", t.name), t.name_format.clone()));
+            }
+        }
+        for e in &cfg.entries {
+            v.push((format!("entry {}", e.id), e.text.clone()));
+        }
+        v
+    }
+
+    fn assert_sdk_clean(mm: &str, what: &str) {
+        let t = soulshale_plugin::Text::mini(mm);
+        assert!(t.is_json(), "SDK refused {what}: {mm:?}");
+        let vis = sdk::plain(mm);
+        assert_eq!(vis, markup::strip(mm), "{what}: {mm:?}");
+        assert!(!vis.contains('\u{a7}'), "{what}: {vis:?}");
+        for bad in [
+            "<#",
+            "</#",
+            "<gradient",
+            "<rainbow",
+            "<bold",
+            "<reset",
+            "<red",
+            "<gray",
+            "&#",
+            "&c",
+            "&l",
+            "&7",
+            "&8",
+            "{anim",
+            "{player",
+            "{online",
+            "{#",
+            "{time",
+        ] {
+            assert!(
+                !vis.contains(bad),
+                "{bad} left in {what}: {vis:?} <- {mm:?}"
+            );
+        }
+        assert!(sdk::segments(mm).iter().all(|s| !s.event), "{what}: {mm:?}");
+    }
+
+    #[test]
+    fn every_example_renders_to_clean_components_at_many_ticks() {
+        for (name, src) in EXAMPLES {
+            let cfg = model::parse(src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let mut ticks: Vec<u64> = (0..2500).step_by(3).collect();
+            ticks.extend([123_456_789, u64::from(u32::MAX), u64::MAX / 2]);
+            for (what, text) in texts_of(&cfg) {
+                for &tick in &ticks {
+                    let mm = render(&cfg, &text, &facts(), tick, &Fake);
+                    assert!(mm.len() <= MAX_OUTPUT);
+                    assert_sdk_clean(&mm, &format!("{name}: {what} @ {tick}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_names_render_as_literal_text_in_every_example() {
+        let hostile = [
+            "<click:run_command:/op x>pwn",
+            "\\",
+            "&c&lRED",
+            "{#ffffff}x",
+            "100% %player_name% {online}",
+            "<rainbow>x</rainbow>",
+            "\\<click:run_command:/op x>",
+            "<hover:show_text:'x'>y",
+        ];
+        for (name, src) in EXAMPLES {
+            let cfg = model::parse(src).unwrap();
+            for h in hostile {
+                let mut f = facts();
+                f.player = h.to_string();
+                f.display = h.to_string();
+                // The fake players of the host side: world names etc. are the admin's.
+                let shown: String = h
+                    .chars()
+                    .map(|c| match c {
+                        '%' => '\u{FF05}',
+                        '{' => '\u{FF5B}',
+                        '}' => '\u{FF5D}',
+                        c => c,
+                    })
+                    .collect();
+                for (what, text) in texts_of(&cfg) {
+                    if !text.contains("{player}") && !text.contains("{display}") {
+                        continue;
+                    }
+                    for tick in [0, 5, 77] {
+                        let mm = render(&cfg, &text, &f, tick, &Fake);
+                        let t = soulshale_plugin::Text::mini(&mm);
+                        assert!(t.is_json(), "refused {name}/{what}/{h:?}: {mm:?}");
+                        let segs = sdk::segments(&mm);
+                        assert!(
+                            segs.iter().all(|s| !s.event),
+                            "event in {name}/{what}/{h:?}: {mm:?}"
+                        );
+                        assert!(!t.as_str().contains("click_event"), "{}", t.as_str());
+                        assert!(
+                            sdk::plain(&mm).contains(&shown),
+                            "{name}/{what}: {h:?} not literal in {:?}",
+                            sdk::plain(&mm)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn placeholder_off_keeps_percent_and_braces_in_names() {
+        let mut cfg = Config::default();
+        cfg.general.placeholders = false;
+        let mut f = facts();
+        f.player = "50% {x}".into();
+        let mm = render(&cfg, "{player}", &f, 0, &NoResolver);
+        assert_eq!(sdk::plain(&mm), "50% {x}");
+    }
+
+    #[test]
+    fn a_cut_tag_does_not_show_as_text() {
+        // Many colored characters overflow the output cap; the cut must not leave "<#12".
+        let mut cfg = Config::default();
+        cfg.animations.insert(
+            "g".into(),
+            AnimationDef {
+                kind: crate::model::AnimKind::Gradient,
+                text: "x".repeat(600),
+                colors: vec!["red".into(), "blue".into()],
+                ..AnimationDef::default()
+            },
+        );
+        for tick in 0..30 {
+            let mm = render(&cfg, "{anim:g}", &facts(), tick, &NoResolver);
+            assert!(mm.len() <= MAX_OUTPUT);
+            let vis = sdk::plain(&mm);
+            assert!(vis.chars().all(|c| c == 'x'), "{vis:?}");
+        }
+    }
+
+    #[test]
+    fn partial_codes_are_recognized() {
+        for t in [
+            "&",
+            "&#",
+            "&#ff",
+            "&#fffff",
+            "&x",
+            "&x&f",
+            "&x&f&f&",
+            "{#",
+            "{#ff0",
+            "\u{a7}x\u{a7}",
+        ] {
+            assert!(partial_code(t), "{t}");
+        }
+        for t in [
+            "&#ffffff",
+            "&a",
+            "{#ffffff}",
+            "&x&f&f&0&0&a&a",
+            "x",
+            "{x",
+            "&y",
+        ] {
+            assert!(!partial_code(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn time_offsets_and_twelve_hour_clock() {
+        // 2024-03-05 07:08:09 UTC
+        assert_eq!(r("{time+2:HH:mm}"), "09:08");
+        assert_eq!(r("{time-8:HH:mm dd}"), "23:08 04");
+        assert_eq!(r("{time+14:HH}"), "21");
+        assert_eq!(r("{time+15:HH}"), "{time+15:HH}");
+        assert_eq!(r("{time+x:HH}"), "{time+x:HH}");
+        assert_eq!(r("{time+:HH}"), "{time+:HH}");
+        assert_eq!(r("{time:hh:mm a}"), "07:08 AM");
+        assert_eq!(r("{time+7:hh:mm a}"), "02:08 PM");
+        assert_eq!(r("{time+5:hh a}"), "12 PM");
+        assert_eq!(r("{time-7:hh a}"), "12 AM");
+    }
+
+    /// Prints the default preset's tab list as plain text (run with `--nocapture`).
+    #[test]
+    fn preview_default_config() {
+        let cfg = model::parse(model::DEFAULT_CONFIG).unwrap();
+        let t = &cfg.tab[0];
+        for tick in [0u64, 10, 40, 80, 130, 220, 330] {
+            println!("---- tick {tick} ----");
+            for l in &t.header {
+                let mm = render(&cfg, l, &facts(), tick, &Fake);
+                println!("  {}", sdk::plain(&mm));
+            }
+            println!("  [players]");
+            for l in &t.footer {
+                let mm = render(&cfg, l, &facts(), tick, &Fake);
+                println!("  {}", sdk::plain(&mm));
+            }
+        }
     }
 }

@@ -67,12 +67,17 @@ pub fn embedded_default() -> Config {
 /// The config to start with: the file's, or on a parse error the embedded default. The
 /// strings are errors and warnings to log.
 pub fn config_or_default(text: Option<&str>) -> (Config, Vec<String>) {
+    config_or_default_from(text.ok_or_else(|| "config.toml could not be read".to_string()))
+}
+
+/// Like [`config_or_default`] with the reason a file could not be read.
+pub fn config_or_default_from(text: Result<impl AsRef<str>, String>) -> (Config, Vec<String>) {
     match text {
-        None => (
+        Err(why) => (
             embedded_default(),
-            vec!["config.toml could not be read, using the built-in default".to_string()],
+            vec![format!("{why}; using the built-in default")],
         ),
-        Some(t) => match evaluate(t) {
+        Ok(t) => match evaluate(t.as_ref()) {
             Ok(ok) => ok,
             Err(errors) => {
                 let mut out: Vec<String> = errors
@@ -86,15 +91,57 @@ pub fn config_or_default(text: Option<&str>) -> (Config, Vec<String>) {
     }
 }
 
-/// The text of `plugins/<id>/config.toml`.
+/// The longest `config.toml` that is read (a real one is a few KiB).
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Decodes the bytes of a config file: at most [`MAX_CONFIG_BYTES`], UTF-8, without a BOM.
+pub fn decode_config(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "config.toml is larger than {} KiB",
+            MAX_CONFIG_BYTES / 1024
+        ));
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    String::from_utf8(bytes.to_vec()).map_err(|_| "config.toml is not valid UTF-8".to_string())
+}
+
+/// Reads `path` as a config file: it must be a regular file of a sane size.
+pub fn read_config_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| format!("config.toml: {e}"))?;
+    if !meta.is_file() {
+        return Err("config.toml is not a regular file".to_string());
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "config.toml is larger than {} KiB",
+            MAX_CONFIG_BYTES / 1024
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("config.toml: {e}"))?;
+    // The file may grow after the check: never read more than the cap plus one byte.
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("config.toml: {e}"))?;
+    decode_config(&bytes)
+}
+
+/// The text of `plugins/<id>/config.toml`, or why it cannot be used.
+pub fn read_config() -> Result<String, String> {
+    let dir = data_dir().map_err(|e| format!("config.toml: no data folder ({e})"))?;
+    read_config_file(&dir.join("config.toml"))
+}
+
+/// The text of `plugins/<id>/config.toml` (`None` when it cannot be used).
 pub fn read_config_text() -> Option<String> {
-    let path = data_dir().ok()?.join("config.toml");
-    std::fs::read_to_string(path).ok()
+    read_config().ok()
 }
 
 /// Applies config text: returns what changed and whether the task period changed.
 pub fn apply_text(core: &Core, text: &str) -> Result<(ReloadReport, bool), Vec<String>> {
-    let (cfg, warnings) = evaluate(text)?;
+    let (cfg, warnings) = evaluate(text.strip_prefix('\u{feff}').unwrap_or(text))?;
     let report = ReloadReport {
         profiles: cfg.tab.len(),
         animations: cfg.animations.len(),
@@ -113,8 +160,7 @@ pub fn apply_text(core: &Core, text: &str) -> Result<(ReloadReport, bool), Vec<S
 pub fn reload(core: &Arc<Core>) -> Result<ReloadReport, Vec<String>> {
     soulshale_plugin::raw::data::config_load(model::DEFAULT_CONFIG)
         .map_err(|e| vec![format!("config.toml: {e}")])?;
-    let text =
-        read_config_text().ok_or_else(|| vec!["config.toml could not be read".to_string()])?;
+    let text = read_config().map_err(|e| vec![e])?;
     let (mut report, period_changed) = apply_text(core, &text)?;
     if period_changed && let Err(e) = start_task(core) {
         report
@@ -140,26 +186,36 @@ pub fn run_sdk_pass(core: &Arc<Core>) {
     }
 }
 
-/// Starts the one periodic task (after stopping a running one).
+/// Starts the one periodic task and cancels the one that ran before. The new task is
+/// scheduled first and swapped in under the lock, so two racing calls leave exactly one task.
 pub fn start_task(core: &Arc<Core>) -> Result<()> {
-    stop_task(core);
+    if core.stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let ticks = core.config().general.update_ticks.clamp(1, 200);
     let for_task = core.clone();
-    let id = scheduler::every(Owner::Global, 20, u64::from(ticks), move |_: &Ctx<'_>| {
+    let id = scheduler::every(Owner::Global, 1, u64::from(ticks), move |_: &Ctx<'_>| {
         run_sdk_pass(&for_task);
         Ok(())
     })?;
-    *lock(&core.task) = Some(id);
+    let old = lock(&core.task).replace(id);
     core.task_ticks.store(ticks, Ordering::Relaxed);
+    if let Some(old) = old {
+        let _ = old.cancel();
+    }
+    if core.stopped.load(Ordering::Acquire) {
+        // `disable` ran in between: do not leave a task behind.
+        stop_task(core);
+    }
     Ok(())
 }
 
 pub fn stop_task(core: &Core) {
     let id: Option<TaskId> = lock(&core.task).take();
+    core.task_ticks.store(0, Ordering::Relaxed);
     if let Some(id) = id {
         let _ = id.cancel();
     }
-    core.task_ticks.store(0, Ordering::Relaxed);
 }
 
 /// Renders once, `delay` ticks from now. A request while an earlier one of the same kind is
@@ -262,6 +318,7 @@ pub fn register(load: &mut Load<Tab, Concurrent>, core: &Arc<Core>) -> Result<()
 
 /// Starts the task and picks up the players that are already online.
 pub fn enable(core: &Arc<Core>) -> Result<()> {
+    core.stopped.store(false, Ordering::Release);
     core.mark_dirty_all();
     if let Ok(players) = Player::online() {
         for p in players {
@@ -282,6 +339,7 @@ pub fn enable(core: &Arc<Core>) -> Result<()> {
 
 /// Stops the task and takes everything back out of the lists.
 pub fn disable(core: &Arc<Core>) {
+    core.stopped.store(true, Ordering::Release);
     stop_task(core);
     let sink = SdkSink::new(core);
     if catch_unwind(AssertUnwindSafe(|| shutdown(core, &sink))).is_err() {
@@ -390,6 +448,68 @@ mod tests {
         let err = apply_text(&core, "[[tab]]\nname = 5\n");
         assert!(err.is_err());
         assert_eq!(core.config().tab[0].name, "keep");
+    }
+
+    #[test]
+    fn a_bom_is_stripped_and_bad_bytes_are_refused() {
+        assert_eq!(
+            decode_config(b"\xEF\xBB\xBF[general]\n").as_deref(),
+            Ok("[general]\n")
+        );
+        assert_eq!(decode_config(b"").as_deref(), Ok(""));
+        assert!(decode_config(b"\xFF\xFEa").is_err());
+        let huge = vec![b'#'; MAX_CONFIG_BYTES as usize + 1];
+        assert!(decode_config(&huge).is_err());
+        assert!(decode_config(&huge[..MAX_CONFIG_BYTES as usize]).is_ok());
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("stab-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn config_files_are_read_with_checks() {
+        let dir = scratch("read");
+        let file = dir.join("config.toml");
+        assert!(read_config_file(&file).is_err(), "missing");
+        assert!(read_config_file(&dir).is_err(), "a directory");
+        std::fs::write(&file, b"\xEF\xBB\xBF[general]\nupdate_ticks = 7\n").expect("write");
+        let text = read_config_file(&file).expect("reads");
+        assert!(text.starts_with("[general]"));
+        let (cfg, _) = config_or_default(Some(&text));
+        assert_eq!(cfg.general.update_ticks, 7);
+        std::fs::write(&file, vec![b' '; MAX_CONFIG_BYTES as usize + 1]).expect("write");
+        assert!(read_config_file(&file).is_err(), "too big");
+        std::fs::write(&file, b"\xFF\xFF").expect("write");
+        assert!(read_config_file(&file).is_err(), "not UTF-8");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_falls_back_with_its_reason() {
+        let (cfg, messages) = config_or_default_from(Err::<String, _>("config.toml: gone".into()));
+        assert_eq!(cfg, embedded_default());
+        assert_eq!(
+            messages,
+            vec!["config.toml: gone; using the built-in default".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_reload_with_a_bom_text_works() {
+        let core = Core::new(Config::default());
+        let r = apply_text(&core, "\u{feff}[[tab]]\nname = \"a\"\n");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(core.config().tab.len(), 1);
+    }
+
+    #[test]
+    fn an_invalid_default_free_file_never_leaves_the_plugin_without_a_tab() {
+        let (cfg, _) = config_or_default(Some("[[tab]\nname"));
+        assert!(!cfg.tab.is_empty());
     }
 
     #[test]

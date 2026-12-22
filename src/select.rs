@@ -35,8 +35,14 @@ const STEP: i64 = 1000;
 /// Largest index that still gets its own value; keeps every order inside `i32`.
 const INDEX_CAP: usize = 1_000_000;
 
+/// Equal ignoring ASCII case and surrounding spaces; a blank name equals nothing.
+fn eq_ci(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    !a.is_empty() && a.eq_ignore_ascii_case(b.trim())
+}
+
 fn contains_ci(list: &[String], value: &str) -> bool {
-    list.iter().any(|s| s.eq_ignore_ascii_case(value))
+    list.iter().any(|s| eq_ci(s, value))
 }
 
 fn conditions(profile: &Profile) -> usize {
@@ -99,12 +105,7 @@ pub fn name_format<'a>(cfg: &'a Config, profile: Option<&'a Profile>, p: &Player
         return &pr.name_format;
     }
     for g in &p.groups {
-        if let Some((_, f)) = cfg
-            .names
-            .groups
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(g))
-        {
+        if let Some((_, f)) = cfg.names.groups.iter().find(|(k, _)| eq_ci(k, g)) {
             return f;
         }
     }
@@ -846,5 +847,63 @@ mod tests {
         cfg.names.groups.insert("g".into(), "G".into());
         let p = facts("", "", &["", "g"], &[]);
         assert_eq!(name_format(&cfg, None, &p), "G");
+    }
+
+    #[test]
+    fn list_order_matches_the_clients_sort() {
+        // The client sorts by order (higher first), then by name without case.
+        let mut cfg = Config::default();
+        cfg.sorting.mode = SortMode::Groups;
+        cfg.sorting.groups = s(&["owner", "admin", "mod", "default"]);
+        let people = [
+            ("zed", vec!["default"]),
+            ("Bob", vec!["admin"]),
+            ("amy", vec!["admin", "owner"]),
+            ("Carl", vec!["MOD"]),
+            ("dave", vec!["unlisted"]),
+            ("eve", vec![]),
+            ("ann", vec!["default", "mod"]),
+        ];
+        let mut rows: Vec<(i32, String)> = people
+            .iter()
+            .map(|(n, g)| {
+                (
+                    sort_order(&cfg, &facts("w", "survival", g, &[])),
+                    (*n).into(),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+        let names: Vec<_> = rows.iter().map(|r| r.1.as_str()).collect();
+        // owner: amy; admin: Bob; mod: ann (her best group), Carl; default: zed; rest by name.
+        assert_eq!(names, ["amy", "Bob", "ann", "Carl", "zed", "dave", "eve"]);
+        // Every listed group is strictly above everything unlisted.
+        let lowest_listed = sort_order(&cfg, &facts("w", "survival", &["default"], &[]));
+        assert!(lowest_listed > sort_order(&cfg, &facts("w", "survival", &["x"], &[])));
+        // A custom entry between two groups.
+        let admin = sort_order(&cfg, &facts("w", "survival", &["admin"], &[]));
+        let modr = sort_order(&cfg, &facts("w", "survival", &["mod"], &[]));
+        assert!(admin > modr && modr > lowest_listed);
+        assert!(1_000_000 > admin);
+    }
+
+    #[test]
+    fn config_names_ignore_surrounding_spaces_and_blank_never_matches() {
+        let mut cfg = Config::default();
+        cfg.sorting.groups = s(&[" Owner ", "admin"]);
+        let owner = sort_order(&cfg, &facts("w", "survival", &["owner"], &[]));
+        let admin = sort_order(&cfg, &facts("w", "survival", &["admin"], &[]));
+        assert!(owner > admin);
+        let mut t = tab("blank", 0);
+        t.worlds = s(&[" "]);
+        let cfg = cfg_with(vec![t]);
+        assert!(pick_profile(&cfg, &facts("", "survival", &[], &[])).is_none());
+        let mut t = tab("w", 0);
+        t.worlds = s(&["  World_Nether "]);
+        let cfg = cfg_with(vec![t]);
+        assert!(pick_profile(&cfg, &facts("world_nether", "survival", &[], &[])).is_some());
     }
 }

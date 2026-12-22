@@ -34,8 +34,7 @@ impl ConcurrentPlugin for Tab {
     fn load(load: &mut Load<Self, Concurrent>) -> Result<Self> {
         // Writes the default file when it does not exist yet.
         load.config(model::DEFAULT_CONFIG)?;
-        let text = lifecycle::read_config_text();
-        let (config, messages) = lifecycle::config_or_default(text.as_deref());
+        let (config, messages) = lifecycle::config_or_default_from(lifecycle::read_config());
         for message in &messages {
             soulshale_plugin::warn!("{message}");
         }

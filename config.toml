@@ -7,6 +7,8 @@
 #  built-in tokens and your own animations:
 #    {player} {display} {world} {online} {max} {ping} {group} {prefix}
 #    {suffix} {gamemode} {mspt} {tps} {time:HH:mm}
+#  {time:...} is UTC; {time+2:HH:mm} / {time-5:HH:mm} shift it by whole hours.
+#  Patterns: yyyy MM dd HH hh mm ss a (AM/PM); other characters stay as they are.
 #    {anim:name}   an animation from [animations.name]
 #  With the placeholder service enabled, %ns_params% placeholders work too.
 #  Changes are picked up with /tablist reload.
@@ -27,12 +29,13 @@ language = "en"
 #  interval = ticks per step (1-1200)
 # ----------------------------------------------------------------------------
 
-# A gradient that slides back and forth over the title.
+# A gradient that slides back and forth over the title. One step per render
+# (interval = update_ticks) keeps it smooth.
 [animations.title]
 type = "gradient"
 text = "<bold>SOULSHALE</bold>"
 colors = ["#7f5af0", "#2cb1ff", "#00e0b8"]
-interval = 2
+interval = 5
 bounce = true
 
 # A rotating tip line: one frame every 5 seconds.
@@ -40,17 +43,17 @@ bounce = true
 type = "frames"
 interval = 100
 frames = [
-  '<dark_gray>Tip: <gray>Use <white>/tablist</white> to see what is available',
-  '<dark_gray>Tip: <gray>Be kind - <white>everyone</white> builds here',
-  '<dark_gray>Tip: <gray>Found a bug? Tell a <white>moderator</white>',
+  '<#2cb1ff>Tip <dark_gray>» <gray>Use <white>/tablist</white> to see what is available',
+  '<#2cb1ff>Tip <dark_gray>» <gray>Be kind - <white>everyone</white> builds here',
+  '<#2cb1ff>Tip <dark_gray>» <gray>Found a bug? Tell a <white>moderator</white>',
 ]
 
-# A softly pulsing status dot.
+# A softly pulsing status dot (a light color fading to a dimmer one, both easy to see).
 [animations.live]
 type = "pulse"
 text = "●"
-colors = ["#00e0b8", "#0b6e5c"]
-interval = 4
+colors = ["#00e0b8", "#138f78"]
+interval = 5
 
 # ----------------------------------------------------------------------------
 #  Names in the list
@@ -92,6 +95,7 @@ priority = 0
 header = [
   '',
   '{anim:title}',
+  '<dark_gray><st>                                      </st>',
   '<gray>Welcome, <white>{display}</white> {anim:live}',
   '',
 ]

@@ -15,6 +15,9 @@ Every text value (header and footer lines, names, animation frames, entries) acc
 * MiniMessage tags: `<#7f5af0>`, `<gradient:#7f5af0:#2cb1ff>`, `<rainbow>`, `<bold>`, ...
 * built-in tokens: `{player} {display} {world} {online} {max} {ping} {group} {prefix} {suffix}
   {gamemode} {mspt} {tps} {time:<pattern>}` (for example `{time:HH:mm}`)
+* `{time:...}` is UTC. `{time+2:HH:mm}` or `{time-5:HH:mm}` shift it by whole hours (0 to 14).
+  Pattern letters: `yyyy` year, `MM` month, `dd` day, `HH` hour (24h), `hh` hour (12h), `mm` minute,
+  `ss` second, `a` AM or PM. Everything else is copied as it is.
 * animations: `{anim:name}` (see below; nesting is limited to depth 4)
 * with `general.placeholders = true`: placeholders of other plugins, for example `%vault_eco_balance%`
 
@@ -63,19 +66,30 @@ case-sensitive. Referencing an unknown animation produces a warning and renders 
 | `text` | `""` | All other types: the text. Needs a non-blank value. |
 | `width` | `16` | `scroll` only: visible characters, 1 to 256 (clamped). |
 | `colors` | `[]` | `gradient`, `pulse`, `blink`: `#rrggbb` or a name such as `gold`. |
-| `bounce` | `false` | Run backwards at the end instead of restarting. |
+| `bounce` | `false` | Run backwards at the end instead of restarting. For `gradient` and `rainbow` the colors slide out and back. |
 | `hold` | `0` | Extra steps to hold at the end (`typewriter`, `frames`). |
 
 Color names: `black dark_blue dark_green dark_aqua dark_red dark_purple gold gray dark_gray
 blue green aqua red light_purple yellow white` (`grey` spellings also work). Other values warn.
-`gradient` and `pulse` without colors fall back to default colors (with a warning).
+`gradient` and `pulse` without colors fall back to default colors (with a warning). Colors that
+are very dark (black, `dark_blue`, `#101010`, ...) are hard to see on the dark tab list and warn too.
+An animation that refers to itself through `{anim:..}` also warns; the cycle is cut.
+
+Notes:
+
+* One animation step per render looks smoothest: set `interval` to `update_ticks` (or a multiple).
+* A `gradient` colors every character on its own, so legacy and MiniMessage formats in its text
+  (`&l`, `<bold>`) are kept. `rainbow`, `pulse` and `blink` color the whole text.
+* `typewriter` and `scroll` cut the text: tags that are open at the cut keep applying, but a
+  `<gradient>` inside a `typewriter` text re-spreads over the letters shown so far. For a
+  typed line use one solid color; use a `gradient` animation for moving colors.
 
 ```toml
 [animations.title]
 type = "gradient"
 text = "<bold>SOULSHALE</bold>"
 colors = ["#7f5af0", "#2cb1ff", "#00e0b8"]
-interval = 2
+interval = 5
 bounce = true
 
 [animations.tip]

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use soulshale_plugin::Text;
 use soulshale_plugin::abi::Uuid;
 use soulshale_plugin::scheduler::TaskId;
+use soulshale_plugin::services::{self, Contract, ProviderInfo};
 
 use crate::control::{Control, Info, ReloadReport};
 use crate::facts::{SkinStore, Slow, WorldNames};
@@ -38,8 +39,30 @@ pub const MAX_PREVIEW_SECONDS: u32 = 86_400;
 pub const SLOW_TTL_TICKS: u64 = 100;
 /// The same while a player has no groups.
 pub const SHORT_SLOW_TTL_TICKS: u64 = 20;
+/// The most host entries queued for removal.
+const MAX_ORPHANS: usize = 8192;
 /// The default cap on SDK sends per pass; the rest follows in the next pass.
 pub const DEFAULT_MAX_SENDS: usize = 2000;
+
+/// The UUID of the host entry shared by all viewers of an entry id.
+pub fn shared_uuid(id: &str) -> u128 {
+    u128::from_be_bytes(crate::select::fake_identity(id).1)
+}
+
+/// The UUID of an entry that only one viewer sees (its text depends on the viewer).
+pub fn exclusive_uuid(id: &str, viewer: u128) -> u128 {
+    u128::from_be_bytes(crate::select::fake_identity(&format!("{id}\u{1}{viewer:032x}")).1)
+}
+
+fn unsupported_bit(kind: &str) -> u32 {
+    match kind {
+        "set_list_name" => 1,
+        "set_list_order" => 2,
+        "list_player" => 4,
+        "entry" => 8,
+        _ => 16,
+    }
+}
 
 /// What an entry of the list looked like when it was last sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +86,9 @@ pub struct PlayerCache {
     pub order: i32,
     /// The per-viewer fake entries this player sees, by entry id.
     pub entries: HashMap<String, EntryView>,
+    /// The entries of `entries` that have a UUID of their own for this viewer (their text
+    /// depends on the viewer), by entry id.
+    pub exclusive: HashMap<String, u128>,
     /// The players unlisted for this viewer.
     pub unlisted: HashSet<u128>,
     /// The name of the profile used at the last pass.
@@ -197,8 +223,17 @@ pub struct Core {
     pub max_sends: AtomicUsize,
     /// Online players at the last pass.
     pub online: AtomicUsize,
-    pub placeholders_seen: AtomicBool,
-    pub groups_seen: AtomicBool,
+    /// Set by `disable`, cleared by `enable`: a stopped plugin renders nothing.
+    pub stopped: AtomicBool,
+    /// A pass is running (passes never overlap).
+    pub running: AtomicBool,
+    /// UUIDs of entries to remove for everybody at the next pass (viewers that left, entries
+    /// that vanished from the config).
+    orphans: Mutex<Vec<u128>>,
+    /// The view last sent for each shared per-viewer entry (one host entry for all viewers).
+    pub shared_entries: Mutex<HashMap<String, EntryView>>,
+    /// Bits of the writes the server does not support (see `unsupported_bit`).
+    unsupported: AtomicU32,
     /// Ticks to use when the server gives none.
     pub fallback_tick: AtomicU64,
 }
@@ -228,8 +263,11 @@ impl Core {
             cursor: AtomicUsize::new(0),
             max_sends: AtomicUsize::new(DEFAULT_MAX_SENDS),
             online: AtomicUsize::new(0),
-            placeholders_seen: AtomicBool::new(false),
-            groups_seen: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            orphans: Mutex::default(),
+            shared_entries: Mutex::default(),
+            unsupported: AtomicU32::new(0),
             fallback_tick: AtomicU64::new(0),
         }
     }
@@ -244,7 +282,31 @@ impl Core {
 
     /// Swaps the settings; the next pass renders everything again and drops what is stale.
     pub fn apply_config(&self, config: Config) {
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
+        let new = Arc::new(config);
+        let old = std::mem::replace(
+            &mut *self.config.write().unwrap_or_else(|e| e.into_inner()),
+            new.clone(),
+        );
+        // Entries that are gone from the file: their host entries (shared by all viewers) are
+        // removed for everybody, which also frees their handles.
+        {
+            let kept: HashSet<&str> = new.entries.iter().map(|e| e.id.as_str()).collect();
+            let mut orphans = lock(&self.orphans);
+            for e in old.entries.iter().filter(|e| !kept.contains(e.id.as_str())) {
+                let uuid = shared_uuid(&e.id);
+                if !orphans.contains(&uuid) && orphans.len() < MAX_ORPHANS {
+                    orphans.push(uuid);
+                }
+            }
+            lock(&self.shared_entries).retain(|id, _| kept.contains(id.as_str()));
+        }
+        let names: HashSet<String> = new
+            .entries
+            .iter()
+            .filter(|e| !e.skin.is_empty())
+            .map(|e| e.skin.to_ascii_lowercase())
+            .collect();
+        self.skins.retain(&names);
         self.texts.clear();
         self.worlds.clear_guesses();
         self.mark_dirty_all();
@@ -278,17 +340,21 @@ impl Core {
         std::mem::take(&mut *lock(&self.resend))
     }
 
-    /// A player joined: it starts with nothing sent.
+    /// A player joined: it starts with nothing sent. A pass that is running must not put back
+    /// what it holds of an earlier session of the same player.
     pub fn joined(&self, player: u128) {
-        lock(&self.left).remove(&player);
+        lock(&self.left).insert(player);
         lock(&self.sent).remove(&player);
         lock(&self.slow).remove(&player);
         self.mark_dirty(player);
     }
 
-    /// A player left: everything about it is dropped.
+    /// A player left: everything about it is dropped (and the host entries only it had are
+    /// removed at the next pass).
     pub fn forget(&self, player: u128) {
-        lock(&self.sent).remove(&player);
+        if let Some(cache) = lock(&self.sent).remove(&player) {
+            self.add_orphans(cache.exclusive.values().copied());
+        }
         lock(&self.slow).remove(&player);
         lock(&self.previews).remove(&player);
         lock(&self.disabled).remove(&player);
@@ -297,7 +363,22 @@ impl Core {
         lock(&self.left).insert(player);
     }
 
-    /// Whether the player left since the pass began (its cache must not come back).
+    /// Queues host entries to be removed for everybody at the next pass.
+    pub fn add_orphans(&self, uuids: impl IntoIterator<Item = u128>) {
+        let mut orphans = lock(&self.orphans);
+        for u in uuids {
+            if orphans.len() >= MAX_ORPHANS {
+                break;
+            }
+            orphans.push(u);
+        }
+    }
+
+    pub fn take_orphans(&self) -> Vec<u128> {
+        std::mem::take(&mut *lock(&self.orphans))
+    }
+
+    /// Whether the player left or joined since the pass began (its cache must not come back).
     pub fn has_left(&self, player: u128) -> bool {
         lock(&self.left).contains(&player)
     }
@@ -305,6 +386,31 @@ impl Core {
     /// Starts a pass: forgets who left before it.
     pub fn begin_pass(&self) {
         lock(&self.left).clear();
+    }
+
+    /// The players that left or joined since the pass began.
+    pub fn churned(&self) -> Vec<u128> {
+        lock(&self.left).iter().copied().collect()
+    }
+
+    /// Whether the server refused a kind of write as unsupported (it is not tried again).
+    pub fn is_unsupported(&self, kind: &str) -> bool {
+        self.unsupported.load(Ordering::Relaxed) & unsupported_bit(kind) != 0
+    }
+
+    pub fn set_unsupported(&self, kind: &str) {
+        self.unsupported
+            .fetch_or(unsupported_bit(kind), Ordering::Relaxed);
+    }
+
+    /// Drops previews that ran out.
+    pub fn sweep_previews(&self, now_ms: i64) {
+        lock(&self.previews).retain(|_, p| now_ms < p.until_ms);
+    }
+
+    /// Puts resend marks back (a capped pass did not serve the player).
+    pub fn restore_resend(&self, players: impl IntoIterator<Item = u128>) {
+        lock(&self.resend).extend(players);
     }
 
     pub fn is_disabled(&self, player: u128) -> bool {
@@ -383,6 +489,11 @@ impl Core {
             .and_then(|c| c.profile.clone())
     }
 
+    /// The names of the installed placeholder providers, comma separated (empty: none).
+    pub fn placeholder_providers(&self) -> String {
+        describe_providers(&providers(Contract::Placeholders))
+    }
+
     pub fn info(&self) -> Info {
         let cfg = self.config();
         Info {
@@ -394,17 +505,34 @@ impl Core {
             online: self.online.load(Ordering::Relaxed),
             disabled: self.disabled_count(),
             placeholders: cfg.general.placeholders,
-            groups_provider: if self.groups_seen.load(Ordering::Relaxed) {
-                "active".to_string()
-            } else {
-                String::new()
-            },
-            placeholder_provider: self.placeholders_seen.load(Ordering::Relaxed),
+            groups_provider: describe_providers(&providers(Contract::Groups)),
+            placeholder_provider: !providers(Contract::Placeholders).is_empty(),
             pass_micros: self.counters.pass_micros.load(Ordering::Relaxed),
             skipped: self.counters.skipped.load(Ordering::Relaxed),
             sent: self.counters.sent.load(Ordering::Relaxed),
         }
     }
+}
+
+/// The providers of a contract (none when the host cannot be asked).
+fn providers(of: Contract) -> Vec<ProviderInfo> {
+    services::providers(of).unwrap_or_default()
+}
+
+/// `name (plugin)` of each provider, or just the plugin when it has no name, comma separated.
+pub fn describe_providers(list: &[ProviderInfo]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for p in list {
+        let text = match (p.name.is_empty(), p.plugin.is_empty()) {
+            (false, false) if p.name != p.plugin => format!("{} ({})", p.name, p.plugin),
+            (false, _) => p.name.clone(),
+            (true, _) => p.plugin.clone(),
+        };
+        if !text.is_empty() && !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out.join(", ")
 }
 
 /// The plugin type. Cheap to clone the core out of for tasks.
@@ -608,8 +736,9 @@ mod tests {
         assert_eq!(core.preview_count(), 0);
         assert!(!core.is_disabled(5));
         assert!(core.has_left(5));
+        core.begin_pass();
         core.joined(5);
-        assert!(!core.has_left(5));
+        assert!(core.has_left(5), "a join during a pass counts as churn");
     }
 
     #[test]
@@ -662,6 +791,122 @@ mod tests {
         assert_eq!(info.disabled, 1);
         assert!(!info.version.is_empty());
         assert!(!info.placeholder_provider);
+    }
+
+    #[test]
+    fn a_leaver_queues_its_exclusive_host_entries_once() {
+        let core = Core::new(Config::default());
+        let mut cache = PlayerCache::default();
+        cache.entries.insert(
+            "x".into(),
+            EntryView {
+                text: String::new(),
+                order: 0,
+                latency: 0,
+                skin: None,
+            },
+        );
+        cache.exclusive.insert("x".into(), 77);
+        lock(&core.sent).insert(5, cache);
+        core.forget(5);
+        assert_eq!(core.take_orphans(), vec![77]);
+        core.forget(5);
+        assert!(core.take_orphans().is_empty());
+    }
+
+    #[test]
+    fn orphans_are_bounded() {
+        let core = Core::new(Config::default());
+        core.add_orphans(0..(MAX_ORPHANS as u128 + 100));
+        assert_eq!(core.take_orphans().len(), MAX_ORPHANS);
+    }
+
+    #[test]
+    fn a_config_swap_queues_entries_that_left_the_file_and_trims_skins() {
+        let core = Core::new(
+            crate::model::parse(
+                "[[entries]]\nid = \"a\"\nskin = \"Notch\"\n[[entries]]\nid = \"b\"\n",
+            )
+            .expect("parses"),
+        );
+        core.skins.set_ready("notch", "[]".into());
+        core.skins.set_ready("gone", "[]".into());
+        lock(&core.shared_entries).insert(
+            "b".into(),
+            EntryView {
+                text: String::new(),
+                order: 0,
+                latency: 0,
+                skin: None,
+            },
+        );
+        core.apply_config(
+            crate::model::parse("[[entries]]\nid = \"a\"\nskin = \"Notch\"\n").expect("parses"),
+        );
+        assert_eq!(core.take_orphans(), vec![shared_uuid("b")]);
+        assert_eq!(core.skins.len(), 1, "only the skin still in the file stays");
+        assert!(lock(&core.shared_entries).is_empty());
+    }
+
+    #[test]
+    fn exclusive_uuids_differ_per_viewer_and_from_the_shared_one() {
+        let a = exclusive_uuid("x", 1);
+        assert_ne!(a, exclusive_uuid("x", 2));
+        assert_ne!(a, exclusive_uuid("y", 1));
+        assert_ne!(a, shared_uuid("x"));
+        assert_eq!(a, exclusive_uuid("x", 1));
+    }
+
+    #[test]
+    fn previews_are_swept_by_time() {
+        let core = Core::new(cfg_with_tabs(&["A"]));
+        core.set_preview(1, "a", 1, 0).expect("known");
+        core.set_preview(2, "a", 100, 0).expect("known");
+        core.sweep_previews(5_000);
+        assert_eq!(core.preview_count(), 1);
+    }
+
+    #[test]
+    fn unsupported_kinds_are_remembered_one_by_one() {
+        let core = Core::new(Config::default());
+        assert!(!core.is_unsupported("set_list_name"));
+        core.set_unsupported("set_list_name");
+        assert!(core.is_unsupported("set_list_name"));
+        assert!(!core.is_unsupported("set_list_order"));
+        assert!(!core.is_unsupported("entry"));
+    }
+
+    #[test]
+    fn provider_names_are_listed_without_duplicates() {
+        use soulshale_plugin::services::ServicePriority;
+        let p = |plugin: &str, name: &str| ProviderInfo {
+            plugin: plugin.into(),
+            priority: ServicePriority::Normal,
+            name: name.into(),
+        };
+        assert_eq!(describe_providers(&[]), "");
+        assert_eq!(
+            describe_providers(&[p("soulshale-perms", "")]),
+            "soulshale-perms"
+        );
+        assert_eq!(
+            describe_providers(&[
+                p("soulshale-placeholders", "player"),
+                p("x", "x"),
+                p("x", "x")
+            ]),
+            "player (soulshale-placeholders), x"
+        );
+        assert_eq!(describe_providers(&[p("", "")]), "");
+    }
+
+    #[test]
+    fn info_without_a_host_has_no_providers() {
+        let core = Core::new(Config::default());
+        let info = core.info();
+        assert_eq!(info.groups_provider, "");
+        assert!(!info.placeholder_provider);
+        assert_eq!(core.placeholder_providers(), "");
     }
 
     #[test]

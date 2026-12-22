@@ -49,6 +49,14 @@ fn tokenize(text: &str) -> Vec<Tok> {
                     continue;
                 }
             }
+        } else if c == '{'
+            && chars.get(i + 1) == Some(&'#')
+            && chars.get(i + 8) == Some(&'}')
+            && chars[i + 2..i + 8].iter().all(char::is_ascii_hexdigit)
+        {
+            out.push(Tok::Tag(chars[i..i + 9].iter().collect()));
+            i += 9;
+            continue;
         } else if c == '&' || c == '\u{a7}' {
             let next = chars.get(i + 1).copied();
             let len = match next {
@@ -205,6 +213,17 @@ fn scroll_period(len: u64, def: &AnimationDef) -> u64 {
     }
 }
 
+/// The length of a closed color cycle of `n` steps: twice as long when it bounces.
+fn cycle_len(n: u64, bounce: bool) -> u64 {
+    if bounce { n * 2 } else { n }
+}
+
+/// The position in a closed cycle of `n` steps: `0..n`, or a triangle `0..=n..1` when it bounces.
+fn cycle_pos(n: u64, bounce: bool, step: u64) -> u64 {
+    let pos = step % cycle_len(n, bounce);
+    if pos <= n { pos } else { 2 * n - pos }
+}
+
 /// The length of one cycle in steps (at least 1).
 pub fn steps(def: &AnimationDef) -> u64 {
     match def.kind {
@@ -216,8 +235,8 @@ pub fn steps(def: &AnimationDef) -> u64 {
         }
         AnimKind::Typewriter => typewriter_period(visible_count(&tokenize(&def.text)) as u64, def),
         AnimKind::Scroll => scroll_period(visible_count(&tokenize(&def.text)) as u64, def),
-        AnimKind::Gradient => GRADIENT_STEPS,
-        AnimKind::Rainbow => RAINBOW_STEPS,
+        AnimKind::Gradient => cycle_len(GRADIENT_STEPS, def.bounce),
+        AnimKind::Rainbow => cycle_len(RAINBOW_STEPS, def.bounce),
         AnimKind::Pulse => PULSE_SUBSTEPS * colors_of(def, true).len() as u64,
         AnimKind::Blink => {
             let n = colors_of(def, false).len() as u64;
@@ -284,6 +303,46 @@ fn render_typewriter(def: &AnimationDef, step: u64) -> String {
     out
 }
 
+/// What a tag does to the formatting state.
+enum TagEffect {
+    /// Starts a style that stays until closed or reset.
+    Open(String),
+    /// `</name>`: ends the last open tag of that name (and everything opened after it).
+    Close(String),
+    /// `<reset>` / `&r`: ends everything.
+    Reset,
+    /// Changes nothing (`<newline>`, self-closing tags).
+    None,
+}
+
+fn tag_effect(tag: &str) -> TagEffect {
+    let inner = tag.trim_start_matches('<').trim_end_matches('>');
+    if let Some(rest) = inner.strip_prefix('/') {
+        return TagEffect::Close(tag_word(rest));
+    }
+    if tag.starts_with('<') {
+        let word = tag_word(inner);
+        return if word == "reset" {
+            TagEffect::Reset
+        } else if inner.ends_with('/') || matches!(word.as_str(), "newline" | "br") {
+            TagEffect::None
+        } else {
+            TagEffect::Open(word)
+        };
+    }
+    match tag.chars().nth(1) {
+        Some('r' | 'R') => TagEffect::Reset,
+        _ => TagEffect::Open(tag.to_string()),
+    }
+}
+
+fn tag_word(inner: &str) -> String {
+    inner.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// How many open styles a scroll window replays at most.
+const MAX_OPEN: usize = 32;
+
 fn render_scroll(def: &AnimationDef, step: u64) -> String {
     let toks = tokenize(&def.text);
     let len = visible_count(&toks);
@@ -292,11 +351,11 @@ fn render_scroll(def: &AnimationDef, step: u64) -> String {
         return String::new();
     }
     // Each visible char with the tags that precede it.
-    let mut units: Vec<(String, char)> = Vec::with_capacity(len);
-    let mut pending = String::new();
+    let mut units: Vec<(Vec<String>, char)> = Vec::with_capacity(len);
+    let mut pending: Vec<String> = Vec::new();
     for t in toks {
         match t {
-            Tok::Tag(s) => pending.push_str(&s),
+            Tok::Tag(s) => pending.push(s),
             Tok::Ch(c) => units.push((std::mem::take(&mut pending), c)),
         }
     }
@@ -309,8 +368,31 @@ fn render_scroll(def: &AnimationDef, step: u64) -> String {
     } else {
         (pos as usize, len.saturating_add(width), true)
     };
+    // The styles still open where the window starts (the text before it is not shown, but
+    // its tags must still apply, and its closing tags must not be left without an opener).
+    let mut open: Vec<(String, String)> = Vec::new();
+    for (tags, _) in units.iter().take(offset.min(len)) {
+        for tag in tags {
+            match tag_effect(tag) {
+                TagEffect::Open(name) => {
+                    if open.len() >= MAX_OPEN {
+                        open.remove(0);
+                    }
+                    open.push((name, tag.clone()));
+                }
+                TagEffect::Close(name) => {
+                    if let Some(i) = open.iter().rposition(|(n, _)| *n == name) {
+                        open.truncate(i);
+                    }
+                }
+                TagEffect::Reset => open.clear(),
+                TagEffect::None => {}
+            }
+        }
+    }
     let shown = width.min(len + if wrap { width } else { 0 });
-    let mut out = String::new();
+    let mut out: String = open.iter().map(|(_, t)| t.as_str()).collect();
+    let mut styled = !out.is_empty();
     for k in 0..shown {
         let idx = if wrap {
             (offset + k) % total
@@ -319,48 +401,119 @@ fn render_scroll(def: &AnimationDef, step: u64) -> String {
         };
         match units.get(idx) {
             Some((pre, c)) => {
-                out.push_str(pre);
+                // Wrapped around to the start of the text: its styles begin from scratch.
+                if wrap && k > 0 && idx == 0 && styled {
+                    out.push_str("<reset>");
+                }
+                styled |= !pre.is_empty();
+                pre.iter().for_each(|t| out.push_str(t));
                 out.push(*c);
             }
             None if wrap => out.push(' '),
             None => break,
         }
     }
-    out.push_str(&pending);
+    pending.iter().for_each(|t| out.push_str(t));
     out
 }
 
-fn render_gradient(def: &AnimationDef, step: u64) -> String {
-    let toks = tokenize(&def.text);
-    let len = visible_count(&toks);
-    if len == 0 {
-        return String::new();
+/// Whether markup conversion may emit `<reset>` for these tokens: a `&r` or `<reset>`, or a
+/// color after a legacy format code. A reset leaves every tag opened before it, so a color tag
+/// wrapped around such a text would not reach its closing tag.
+fn may_reset(toks: &[Tok]) -> bool {
+    let mut formats = false;
+    for t in toks {
+        let Tok::Tag(s) = t else { continue };
+        if s.eq_ignore_ascii_case("<reset>") {
+            return true;
+        }
+        if s.starts_with('<') {
+            continue;
+        }
+        let code = s.chars().nth(1).map(|c| c.to_ascii_lowercase());
+        match code {
+            Some('r') => return true,
+            Some('k'..='o') => formats = true,
+            _ if formats => return true,
+            _ => {}
+        }
     }
-    let colors = colors_of(def, true);
-    let shift = (step % GRADIENT_STEPS) as f64 / GRADIENT_STEPS as f64;
+    false
+}
+
+/// `toks` with every visible character in its own color tag (`color(index, visible_count)`),
+/// each closed again right away: open color tags nest, and the parser stops nesting after 64
+/// levels, which would freeze the colors of a longer text. Other tags pass through.
+fn colored_chars(toks: Vec<Tok>, color: impl Fn(usize, usize) -> Rgb) -> String {
+    let len = visible_count(&toks);
     let mut out = String::new();
     let mut i = 0usize;
-    let mut last = colors[0];
     for t in toks {
         match t {
             Tok::Tag(s) => out.push_str(&s),
             Tok::Ch(c) => {
-                last = loop_color(&colors, i as f64 / len as f64 - shift);
-                out.push_str(&tag(last));
+                let col = color(i, len);
+                out.push_str(&tag(col));
                 out.push(c);
+                out.push_str(&close_tag(col));
                 i += 1;
             }
         }
     }
-    out.push_str(&close_tag(last));
     out
 }
 
-fn render_rainbow(def: &AnimationDef, step: u64) -> String {
-    if visible_count(&tokenize(&def.text)) == 0 {
+/// The whole text in one color: a wrapper tag, or per character when a reset could break it.
+fn colored_text(def: &AnimationDef, c: Rgb) -> String {
+    let toks = tokenize(&def.text);
+    if may_reset(&toks) {
+        colored_chars(toks, |_, _| c)
+    } else {
+        format!("{}{}{}", tag(c), def.text, close_tag(c))
+    }
+}
+
+fn render_gradient(def: &AnimationDef, step: u64) -> String {
+    let toks = tokenize(&def.text);
+    if visible_count(&toks) == 0 {
         return String::new();
     }
-    format!("<rainbow:{}>{}</rainbow>", step % RAINBOW_STEPS, def.text)
+    let colors = colors_of(def, true);
+    let shift = cycle_pos(GRADIENT_STEPS, def.bounce, step) as f64 / GRADIENT_STEPS as f64;
+    colored_chars(toks, |i, len| {
+        loop_color(&colors, i as f64 / len as f64 - shift)
+    })
+}
+
+/// HSV with full saturation and value, like the parser's `<rainbow>`.
+fn hue_color(h: f64) -> Rgb {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let f = h6 - h6.floor();
+    let (r, g, b) = match h6.floor() as u32 {
+        0 => (1.0, f, 0.0),
+        1 => (1.0 - f, 1.0, 0.0),
+        2 => (0.0, 1.0, f),
+        3 => (0.0, 1.0 - f, 1.0),
+        4 => (f, 0.0, 1.0),
+        _ => (1.0, 0.0, 1.0 - f),
+    };
+    let byte = |v: f64| (v * 255.0).floor().clamp(0.0, 255.0) as u8;
+    (byte(r), byte(g), byte(b))
+}
+
+fn render_rainbow(def: &AnimationDef, step: u64) -> String {
+    let toks = tokenize(&def.text);
+    if visible_count(&toks) == 0 {
+        return String::new();
+    }
+    let phase = cycle_pos(RAINBOW_STEPS, def.bounce, step) % RAINBOW_STEPS;
+    if may_reset(&toks) {
+        // Same colors as `<rainbow:phase>`, but not undone by a reset inside the text.
+        return colored_chars(toks, |i, len| {
+            hue_color(i as f64 / len as f64 + phase as f64 / 10.0)
+        });
+    }
+    format!("<rainbow:{phase}>{}</rainbow>", def.text)
 }
 
 fn render_pulse(def: &AnimationDef, step: u64) -> String {
@@ -372,8 +525,7 @@ fn render_pulse(def: &AnimationDef, step: u64) -> String {
     let pos = step % (PULSE_SUBSTEPS * n);
     let i = (pos / PULSE_SUBSTEPS) as usize;
     let f = (pos % PULSE_SUBSTEPS) as f64 / PULSE_SUBSTEPS as f64;
-    let c = lerp(colors[i], colors[(i + 1) % colors.len()], f);
-    format!("{}{}{}", tag(c), def.text, close_tag(c))
+    colored_text(def, lerp(colors[i], colors[(i + 1) % colors.len()], f))
 }
 
 fn render_blink(def: &AnimationDef, step: u64) -> String {
@@ -391,15 +543,12 @@ fn render_blink(def: &AnimationDef, step: u64) -> String {
         }
         1 => {
             if step.is_multiple_of(2) {
-                format!("{}{}{}", tag(colors[0]), def.text, close_tag(colors[0]))
+                colored_text(def, colors[0])
             } else {
                 String::new()
             }
         }
-        n => {
-            let c = colors[(step % n as u64) as usize];
-            format!("{}{}{}", tag(c), def.text, close_tag(c))
-        }
+        n => colored_text(def, colors[(step % n as u64) as usize]),
     }
 }
 
@@ -648,7 +797,10 @@ mod tests {
         let mut d = text(AnimKind::Gradient, "<b>a&lb");
         d.colors = vec!["#abc".into()];
         let out = render(&d, 3);
-        assert!(out.contains("<b><#aabbcc>a&l<#aabbcc>b"), "{out}");
+        assert!(
+            out.contains("<b><#aabbcc>a</#aabbcc>&l<#aabbcc>b</#aabbcc>"),
+            "{out}"
+        );
         assert_eq!(plain(&out), "ab");
     }
 
@@ -910,5 +1062,265 @@ mod tests {
         };
         assert_eq!(render(&d, 9), "a");
         assert_eq!(render(&d, 10), "b");
+    }
+
+    // ---- through the server SDK's real MiniMessage parser ----
+
+    use crate::markup::{self, sdk};
+
+    fn every_kind() -> Vec<AnimationDef> {
+        let colors: Vec<String> = ["#7f5af0", "#2cb1ff", "gold", "#00e0b8"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut v = Vec::new();
+        for kind in [
+            AnimKind::Typewriter,
+            AnimKind::Scroll,
+            AnimKind::Gradient,
+            AnimKind::Rainbow,
+            AnimKind::Pulse,
+            AnimKind::Blink,
+        ] {
+            for text in [
+                "SOULSHALE",
+                "<bold>SOULSHALE</bold>",
+                "&lBold &7gray &#ff8800hex",
+                "<gradient:red:blue>nested</gradient> end",
+                "\u{e4}\u{f6}\u{fc} \u{25cf} \u{1f600}",
+                "x",
+            ] {
+                for bounce in [false, true] {
+                    v.push(AnimationDef {
+                        kind,
+                        interval: 1,
+                        text: text.into(),
+                        width: 6,
+                        colors: colors.clone(),
+                        bounce,
+                        hold: 2,
+                        ..AnimationDef::default()
+                    });
+                }
+            }
+        }
+        for bounce in [false, true] {
+            v.push(AnimationDef {
+                kind: AnimKind::Frames,
+                interval: 1,
+                frames: vec!["&aOne".into(), "<red>Two".into(), "{#00ff00}Three".into()],
+                bounce,
+                hold: 1,
+                ..AnimationDef::default()
+            });
+        }
+        v
+    }
+
+    #[test]
+    fn every_type_parses_in_the_sdk_at_many_ticks() {
+        for d in every_kind() {
+            for tick in (0..300u64).chain([1_000_003, u64::from(u32::MAX), u64::MAX - 1]) {
+                let out = render(&d, tick);
+                let mm = markup::to_minimessage(&out);
+                assert!(
+                    soulshale_plugin::Text::mini(&mm).is_json(),
+                    "{:?} tick {tick}: {mm:?}",
+                    d.kind
+                );
+                let vis = sdk::plain(&mm);
+                assert_eq!(vis, markup::strip(&out), "{:?} tick {tick}: {mm:?}", d.kind);
+                assert!(!vis.contains('\u{a7}'), "{vis:?}");
+                for bad in [
+                    "<#",
+                    "</#",
+                    "<gradient",
+                    "<rainbow",
+                    "<bold",
+                    "&#",
+                    "&c",
+                    "&l",
+                ] {
+                    assert!(
+                        !vis.contains(bad),
+                        "{bad} in {vis:?} ({:?} tick {tick})",
+                        d.kind
+                    );
+                }
+                assert!(
+                    sdk::segments(&mm).iter().all(|s| !s.event),
+                    "{:?}: {mm:?}",
+                    d.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_colors_do_not_freeze_on_long_texts() {
+        let mut d = text(AnimKind::Gradient, &"x".repeat(200));
+        d.colors = vec!["#ff0000".into(), "#0000ff".into()];
+        let mm = markup::to_minimessage(&render(&d, 0));
+        let colors: Vec<_> = sdk::segments(&mm)
+            .into_iter()
+            .filter(|s| !s.text.is_empty())
+            .map(|s| s.color)
+            .collect();
+        assert_eq!(colors.len(), 200);
+        assert!(colors.iter().all(Option::is_some));
+        // The last 100 characters keep moving through the loop (it was frozen after 64).
+        let tail: std::collections::HashSet<_> = colors[100..].iter().collect();
+        assert!(tail.len() > 20, "{} distinct colors", tail.len());
+    }
+
+    #[test]
+    fn gradient_keeps_legacy_bold_on_every_char() {
+        let mut d = text(AnimKind::Gradient, "&lSOUL");
+        d.colors = vec!["#7f5af0".into(), "#2cb1ff".into()];
+        let mm = markup::to_minimessage(&render(&d, 5));
+        let segs: Vec<_> = sdk::segments(&mm)
+            .into_iter()
+            .filter(|s| !s.text.is_empty())
+            .collect();
+        assert_eq!(segs.len(), 4);
+        assert!(segs.iter().all(|s| s.bold && s.color.is_some()), "{segs:?}");
+    }
+
+    #[test]
+    fn rainbow_and_gradient_bounce_run_back_and_forth() {
+        for kind in [AnimKind::Gradient, AnimKind::Rainbow] {
+            let mut d = text(kind, "Hello");
+            d.colors = vec!["red".into(), "blue".into(), "gold".into()];
+            d.bounce = true;
+            let n = steps(&d);
+            let plain_steps = steps(&AnimationDef {
+                bounce: false,
+                ..d.clone()
+            });
+            assert_eq!(n, plain_steps * 2);
+            // Out and back through the same frames, no jump at the turn.
+            for k in 1..plain_steps {
+                assert_eq!(render(&d, k), render(&d, n - k), "{kind:?} {k}");
+            }
+            assert_eq!(render(&d, 0), render(&d, n));
+        }
+    }
+
+    #[test]
+    fn rainbow_phase_changes_the_sdk_colors() {
+        let d = text(AnimKind::Rainbow, "Rainbow");
+        let colors = |t| -> Vec<Option<String>> {
+            sdk::segments(&markup::to_minimessage(&render(&d, t)))
+                .into_iter()
+                .filter(|s| !s.text.is_empty())
+                .map(|s| s.color)
+                .collect()
+        };
+        assert_ne!(colors(0), colors(1));
+        assert_eq!(colors(0), colors(10));
+        assert_eq!(colors(0).len(), 7);
+    }
+
+    #[test]
+    fn scroll_window_has_constant_width_when_wrapping() {
+        let d = AnimationDef {
+            width: 8,
+            ..text(AnimKind::Scroll, "Hello World")
+        };
+        for t in 0..60 {
+            assert_eq!(plain(&render(&d, t)).chars().count(), 8, "tick {t}");
+        }
+    }
+
+    #[test]
+    fn typewriter_shows_each_prefix_once_per_cycle() {
+        let d = AnimationDef {
+            hold: 3,
+            ..text(AnimKind::Typewriter, "abc")
+        };
+        // Empty, a, ab, abc, then hold: the full text stays for 3 + 1 steps.
+        assert_eq!(seq(&d, 8), ["", "a", "ab", "abc", "abc", "abc", "abc", ""]);
+        assert_eq!(steps(&d), 7);
+    }
+
+    #[test]
+    fn default_color_fallback_is_readable() {
+        // No usable color: white and gold, both bright.
+        for c in colors_of(&text(AnimKind::Pulse, "x"), true) {
+            assert!(luminance(c) > 0.3);
+        }
+    }
+
+    /// Relative luminance, sRGB (0 black, 1 white).
+    fn luminance((r, g, b): Rgb) -> f64 {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    #[test]
+    fn rainbow_fallback_matches_the_parsers_rainbow() {
+        let colors = |mm: &str| -> Vec<Option<String>> {
+            sdk::segments(mm)
+                .into_iter()
+                .filter(|s| !s.text.is_empty())
+                .map(|s| s.color.map(|c| c.to_lowercase()))
+                .collect()
+        };
+        for phase in 0..10u64 {
+            let toks = tokenize("Rainbow!");
+            let own = colored_chars(toks, |i, len| {
+                hue_color(i as f64 / len as f64 + phase as f64 / 10.0)
+            });
+            let native = format!("<rainbow:{phase}>Rainbow!</rainbow>");
+            // The parser works in f32: one step of difference per channel is rounding.
+            let (a, b) = (colors(&own), colors(&native));
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(&b) {
+                let (x, y) = (x.as_deref().unwrap_or("#"), y.as_deref().unwrap_or("#"));
+                let ch =
+                    |h: &str, k: usize| i32::from_str_radix(&h[1 + 2 * k..3 + 2 * k], 16).unwrap();
+                for k in 0..3 {
+                    assert!((ch(x, k) - ch(y, k)).abs() <= 1, "phase {phase}: {x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_inside_the_text_does_not_strand_the_closing_tag() {
+        for kind in [AnimKind::Rainbow, AnimKind::Pulse, AnimKind::Blink] {
+            let mut d = text(kind, "&lBold &7gray &rplain");
+            d.colors = vec!["#7f5af0".into(), "#2cb1ff".into()];
+            let mm = markup::to_minimessage(&render(&d, 1));
+            assert_eq!(sdk::plain(&mm), "Bold gray plain", "{kind:?}: {mm}");
+        }
+    }
+
+    #[test]
+    fn scroll_window_replays_open_styles_and_drops_orphan_closers() {
+        let d = AnimationDef {
+            width: 4,
+            bounce: true,
+            ..text(AnimKind::Scroll, "<bold>ABCDEF</bold>GH")
+        };
+        // Window "CDEF" starts inside the bold run.
+        let out = render(&d, 2);
+        assert!(out.starts_with("<bold>CDE"), "{out}");
+        // Window "EFGH" starts inside it, too, and sees the closer.
+        let out = render(&d, 4);
+        assert_eq!(sdk::plain(&markup::to_minimessage(&out)), "EFGH");
+        // Window "FGH" has the bold closed before it: no tag is replayed.
+        let segs = sdk::segments(&markup::to_minimessage(&render(&d, 4)));
+        assert!(
+            segs.iter().any(|s| s.text.contains('G') && !s.bold),
+            "{segs:?}"
+        );
     }
 }

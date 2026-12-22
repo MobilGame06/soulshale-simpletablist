@@ -36,11 +36,11 @@ plugin Simple Tablist. The feature set was used as a guide for what a tab list p
   matching tab wins.
 - **Name formats.** Prefix and suffix in the list, a format per group, a format per tab.
 - **Sorting.** By group order, alphabetical, or the game's own order.
-- **Hiding.** Players with a permission are not listed for others.
+- **Hiding.** Players with a permission are not listed for other players (the list entry only).
 - **Custom lines.** Extra entries in the list (fake players) with their own order, latency and
   skin.
-- **Per-player toggle.** Every player can switch the plugin's tab list off for themselves.
-- **Preview.** Show yourself another tab for a few seconds.
+- **Per-player toggle.** Every player can remove the header and footer for themselves.
+- **Preview.** Show yourself another tab for 1 to 300 seconds.
 - **Reload.** `/stab reload` applies a changed config; a broken file is rejected and the old
   settings stay.
 - **Low overhead.** One global task renders all players. A packet is sent only when the rendered
@@ -64,20 +64,20 @@ other plugins, then the color markup.
 | `<click:...>`, `<hover:...>` | MiniMessage click and hover events. |
 | `<bold>`, `<gray>`, ... | Other MiniMessage tags pass through. |
 | `{player}` | The player's name. |
-| `{display}` | The player's display name. |
+| `{display}` | The player's name (the same as `{player}`). |
 | `{world}` | The player's world. |
 | `{online}`, `{max}` | Players online, player slots. |
 | `{ping}` | The player's latency in ms. |
-| `{group}` | The player's primary group. |
+| `{group}` | The player's primary group (empty without a groups provider). |
 | `{prefix}`, `{suffix}` | Prefix and suffix from the groups service. |
 | `{gamemode}` | The player's game mode. |
-| `{mspt}`, `{tps}` | Server tick time and tick rate. |
-| `{time:HH:mm}` | The current time in the given pattern. |
+| `{mspt}`, `{tps}` | Server tick time and tick rate, one decimal. Empty when not reported. |
+| `{time:HH:mm}` | The current time in UTC. The pattern knows `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`. |
 | `{anim:name}` | The animation `[animations.name]`. Nesting is limited to depth 4. |
 | `%ns_param%`, `{ns_param}` | A placeholder resolved by an installed provider, for example `%player_ping%`. Only when `general.placeholders = true`. |
 
 Unknown tokens stay literal. `{player}` and `{display}` are escaped, so a player cannot inject
-tags through a name. `{prefix}`, `{suffix}` and provider values are trusted, because an
+tags or placeholders through a name. `{prefix}`, `{suffix}` and provider values are trusted, because an
 administrator sets them. A rendered line is capped at 4096 bytes.
 
 ## Installation
@@ -126,23 +126,26 @@ The command is `/stab`, with the aliases `/simpletablist` and `/tablist`.
 | `/stab reload` | `soulshale-simpletablist.reload` | Op |
 | `/stab info` | `soulshale-simpletablist.info` | Op |
 | `/stab toggle` | `soulshale-simpletablist.toggle` | everyone |
-| `/stab preview <profile>` | `soulshale-simpletablist.preview` | Op |
-| `/stab profile` | `soulshale-simpletablist.command` | everyone |
-| `/stab animations` | `soulshale-simpletablist.command` | everyone |
+| `/stab preview <profile> [seconds]` | `soulshale-simpletablist.preview` | Op |
+| `/stab profile [players]` | `soulshale-simpletablist.info` | Op |
+| `/stab animations` | `soulshale-simpletablist.info` | Op |
 | `/stab refresh` | `soulshale-simpletablist.reload` | Op |
 
-Two more nodes are not commands: `soulshale-simpletablist.hidden` (not listed for others, default
-false) and `soulshale-simpletablist.staff` (default Op; used by the `staff.toml` preset to pick
+Every command also needs `soulshale-simpletablist.command` (everyone). A subcommand a player may
+not use is hidden from tab completion and from `/stab help`. Two more nodes are not commands:
+`soulshale-simpletablist.hidden` (not listed for others, default nobody) and `soulshale-simpletablist.staff` (default Op; used by the `staff.toml` preset to pick
 the staff tab). Details are in [docs/COMMANDS.md](docs/COMMANDS.md).
 
 ## How it works with other plugins
 
 - **soulshale-perms.** `{prefix}`, `{suffix}` and `{group}` come from the groups service, so
   names in the list show ranks. Group order drives the sorting. Permission conditions on tabs
-  and the hide permission are checked with the server's permission check, which `soulshale-perms` answers when installed. See
+  and the hide permission are checked with the server's permission check, which
+  `soulshale-perms` answers when installed. Group data is cached for 100 ticks. See
   [docs/PLACEHOLDERS-AND-PERMS.md](docs/PLACEHOLDERS-AND-PERMS.md).
 - **soulshale-placeholders.** Any text may contain `%ns_param%` or `{ns_param}`. The host asks the
-  installed provider. Without a provider the text stays as written.
+  installed provider (`%ns_param%` first, then `{ns_param}`). Without a provider the text stays
+  as written.
 
 Neither is required. Without them every built-in `{token}` still works; `{prefix}` and `{suffix}`
 are empty.
@@ -158,20 +161,23 @@ The server's plugin API sets these limits. They are not choices of this plugin.
 - **Real players' latency is not settable.** The bars of real players show their real latency.
   Custom lines have a `latency` value.
 - **Header and footer are re-sent on events.** The server does not keep them. The plugin sends
-  them again when a player joins, changes world or respawns, and in its regular passes.
+  them again when a player joins, changes world or respawns. Otherwise a pass sends them only
+  when the text changed.
 
 ## Edge cases
 
-- An invalid `config.toml` is rejected as a whole at `/stab reload` and at start; the previous
-  settings stay active. Every error is listed with its path.
+- An invalid `config.toml` is rejected as a whole. At `/stab reload` the previous settings stay
+  active and every error is listed with its path. At server start there are no previous
+  settings, so the built-in default is used and the errors are logged.
 - Unknown keys and out-of-range numbers do not fail the load. They are reported as warnings.
 - If no `[[tab]]` matches a player, no header or footer is shown. Add one tab without
-  conditions as the fallback.
-- A reference to an undefined animation renders nothing and produces a warning.
+  conditions as the fallback. With no `[[tab]]` at all, a built-in tab is used.
+- A reference to an undefined animation stays as written (`{anim:name}`) and produces a warning.
 - Without a placeholder provider, `%ns_param%` stays literal. An empty answer from a provider
   replaces the placeholder with nothing.
 - Entry ids longer than 16 characters warn; ids that differ only in case clash.
-- A player who ran `/stab toggle` is not sent this plugin's tab list until they toggle again.
+- A player who ran `/stab toggle` gets no header and footer from this plugin until they toggle
+  again or leave. Name formats, sorting, custom lines and hiding stay in effect.
 
 ## Build
 
@@ -194,10 +200,13 @@ conditions.
 **Can I show different text to different viewers?** Not for real players, see
 [Limits of the platform](#limits-of-the-platform).
 
-**How often is the list updated?** Every `general.update_ticks` ticks (default 5). A packet is
-sent only when the text changed.
+**How often is the list updated?** Every `general.update_ticks` ticks (default 5), and 2 to 3
+ticks after a join, world change, respawn or game mode change. A packet is sent only when the
+text changed. Groups, prefixes and permissions are re-read every 100 ticks (5 seconds), or at
+once when the groups service reports a change.
 
-**How do I hide a staff member?** Grant `soulshale-simpletablist.hidden`.
+**How do I hide a staff member?** Grant `soulshale-simpletablist.hidden`. The player is then
+not listed for others (they still see themselves).
 
 ## License
 

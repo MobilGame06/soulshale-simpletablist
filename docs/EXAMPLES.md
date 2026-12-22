@@ -63,7 +63,7 @@ server.
 
 ## lobby.toml
 
-A typewriter welcome, a rainbow line, owner names in rainbow, and two custom `[[entries]]` that
+A typewriter welcome (one solid color, so it does not shimmer while typing), a rainbow line, owner names in rainbow, and two custom `[[entries]]` that
 act as section headers inside the list.
 
 ```

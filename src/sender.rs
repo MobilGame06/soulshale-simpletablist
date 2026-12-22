@@ -7,7 +7,7 @@
 //! list name, the sort order, the set of unlisted players and every custom entry. A pass over
 //! unchanged state sends nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,18 +20,27 @@ use crate::facts::{
     PlayerResolver, Prepared, ServerNumbers, Skin, SkinStore, Slow, Source, assemble,
     extract_properties, neutral_facts,
 };
+use crate::markup;
 use crate::model::{Config, CustomEntry, Profile, SortMode};
 use crate::select;
 use crate::state::{
-    Core, EntryView, PlayerCache, SHORT_SLOW_TTL_TICKS, SLOW_TTL_TICKS, lock, unix_ms,
+    Core, EntryView, PlayerCache, SHORT_SLOW_TTL_TICKS, SLOW_TTL_TICKS, exclusive_uuid, lock,
+    shared_uuid, unix_ms,
 };
 use crate::template::{self, Facts};
+
+/// The most players a viewer may keep unlisted (players that left stay in it).
+const MAX_UNLISTED: usize = 8192;
 
 /// A failed write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SinkError {
     /// The player (or entry) is not there (any more).
     NotFound,
+    /// The server does not support this write (an old host): it is not tried again.
+    Unsupported,
+    /// The plugin holds too many tab entries (the server's limit).
+    Limit,
     Other(String),
 }
 
@@ -98,6 +107,45 @@ struct Run<'a> {
     hidden: Vec<u128>,
     hidden_set: HashSet<u128>,
     online: HashSet<u128>,
+    /// The server's entry limit was hit in this pass: no new entries until the next one.
+    entries_blocked: bool,
+    /// Whether the text of an entry depends on the viewer, by entry id.
+    dependent: HashMap<String, bool>,
+}
+
+/// Facts that differ in every field a viewer can change (to tell viewer-bound text apart).
+fn probe_facts(base: &Facts, tag: &str) -> Facts {
+    Facts {
+        player: format!("player{tag}"),
+        display: format!("display{tag}"),
+        world: format!("world{tag}"),
+        ping: if tag == "a" { 11 } else { 22 },
+        group: format!("group{tag}"),
+        prefix: format!("prefix{tag}"),
+        suffix: format!("suffix{tag}"),
+        game_mode: format!("mode{tag}"),
+        ..base.clone()
+    }
+}
+
+struct Probe(&'static str);
+
+impl template::Resolver for Probe {
+    fn resolve(&self, text: &str) -> String {
+        if text.contains('%') || text.contains('{') {
+            format!("{text}\u{1}{}", self.0)
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+/// Whether the rendered text of `e` differs from viewer to viewer. Such an entry needs a host
+/// entry (UUID) of its own per viewer: one host entry has one text for all its viewers.
+pub fn viewer_dependent(cfg: &Config, e: &CustomEntry, base: &Facts, tick: u64) -> bool {
+    let a = template::render(cfg, &e.text, &probe_facts(base, "a"), tick, &Probe("a"));
+    let b = template::render(cfg, &e.text, &probe_facts(base, "b"), tick, &Probe("b"));
+    a != b
 }
 
 fn render_lines(
@@ -107,16 +155,33 @@ fn render_lines(
     tick: u64,
     r: &dyn template::Resolver,
 ) -> String {
-    lines
-        .iter()
-        .map(|l| template::render(cfg, l, facts, tick, r))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let rendered = template::render(cfg, line, facts, tick, r);
+        out.push_str(&rendered);
+        // A color or format left open in one line must not run into the next.
+        if i + 1 < lines.len() && rendered.contains('<') {
+            out.push_str("<reset>");
+        }
+    }
+    out
 }
 
 fn uuid_of(id: &str) -> (String, u128) {
     let (name, bytes) = select::fake_identity(id);
     (name, u128::from_be_bytes(bytes))
+}
+
+/// Clears the "a pass is running" flag when the pass ends, also by a panic.
+struct PassGuard<'a>(&'a Core);
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
 }
 
 impl Run<'_> {
@@ -127,6 +192,24 @@ impl Run<'_> {
                 Outcome::Done
             }
             Err(SinkError::NotFound) => Outcome::Gone,
+            Err(SinkError::Unsupported) => {
+                self.core.set_unsupported(kind);
+                if self.core.errors.should_log(kind, self.now) {
+                    self.sink
+                        .warn(&format!("{kind} is not supported by this server; skipped"));
+                }
+                Outcome::Failed
+            }
+            Err(SinkError::Limit) => {
+                self.entries_blocked = true;
+                if self.core.errors.should_log("limit", self.now) {
+                    self.sink.warn(
+                        "the server's limit of tab list entries is reached; \
+                         fewer profile-bound entries with per-player text will be shown",
+                    );
+                }
+                Outcome::Failed
+            }
             Err(SinkError::Other(message)) => {
                 if self.core.errors.should_log(kind, self.now) {
                     self.sink.warn(&format!("{kind} failed: {message}"));
@@ -171,8 +254,8 @@ impl Run<'_> {
         }
     }
 
-    fn spec(&self, id: &str, view: &EntryView) -> EntrySpec {
-        let (name, uuid) = uuid_of(id);
+    fn spec(&self, id: &str, uuid: u128, view: &EntryView) -> EntrySpec {
+        let (name, _) = uuid_of(id);
         let text = if view.text.trim().is_empty() {
             Text::plain(" ")
         } else {
@@ -194,22 +277,26 @@ impl Run<'_> {
         let mut map = std::mem::take(&mut *lock(&self.core.global_entries));
         let facts = neutral_facts(srv, self.now);
         let mut seen: HashSet<&str> = HashSet::new();
-        for e in cfg.entries.iter().filter(|e| e.profiles.is_empty()) {
-            if !seen.insert(e.id.as_str()) {
-                continue;
+        if !self.core.is_unsupported("entry") {
+            for e in cfg.entries.iter().filter(|e| e.profiles.is_empty()) {
+                if !seen.insert(e.id.as_str()) {
+                    continue;
+                }
+                let view = self.entry_view(e, &facts, None);
+                if map.get(&e.id) == Some(&view) {
+                    self.skipped += 1;
+                    continue;
+                }
+                if self.over_budget() || (self.entries_blocked && !map.contains_key(&e.id)) {
+                    continue;
+                }
+                let spec = self.spec(&e.id, shared_uuid(&e.id), &view);
+                if let Outcome::Done = self.call("entry", self.sink.entry_everyone(&spec)) {
+                    map.insert(e.id.clone(), view);
+                }
             }
-            let view = self.entry_view(e, &facts, None);
-            if map.get(&e.id) == Some(&view) {
-                self.skipped += 1;
-                continue;
-            }
-            if self.over_budget() {
-                continue;
-            }
-            let spec = self.spec(&e.id, &view);
-            if let Outcome::Done = self.call("entry", self.sink.entry_everyone(&spec)) {
-                map.insert(e.id.clone(), view);
-            }
+        } else {
+            seen.extend(cfg.entries.iter().map(|e| e.id.as_str()));
         }
         let stale: Vec<String> = map
             .keys()
@@ -217,11 +304,24 @@ impl Run<'_> {
             .cloned()
             .collect();
         for id in stale {
-            let (_, uuid) = uuid_of(&id);
-            let _ = self.call("entry", self.sink.remove_everyone(uuid));
-            map.remove(&id);
+            // A failed removal is tried again in the next pass.
+            if let Outcome::Done | Outcome::Gone =
+                self.call("entry", self.sink.remove_everyone(shared_uuid(&id)))
+            {
+                map.remove(&id);
+            }
         }
         *lock(&self.core.global_entries) = map;
+    }
+
+    /// Whether the text of the entry differs from viewer to viewer (decided once per pass).
+    fn is_dependent(&mut self, e: &CustomEntry, facts: &Facts) -> bool {
+        if let Some(d) = self.dependent.get(&e.id) {
+            return *d;
+        }
+        let d = viewer_dependent(self.cfg, e, facts, self.tick);
+        self.dependent.insert(e.id.clone(), d);
+        d
     }
 
     /// Serves one viewer. `false` when the player is gone.
@@ -245,10 +345,11 @@ impl Run<'_> {
             source: self.src,
             player: Some(uuid),
         };
+        let disabled = self.core.is_disabled(uuid);
 
         // Header and footer.
         let (header, footer) = match profile {
-            Some(pr) if !self.core.is_disabled(uuid) => (
+            Some(pr) if !disabled => (
                 render_lines(cfg, &pr.header, &p.tf, self.tick, &resolver),
                 render_lines(cfg, &pr.footer, &p.tf, self.tick, &resolver),
             ),
@@ -271,48 +372,67 @@ impl Run<'_> {
             }
         }
 
-        // The name in the list.
-        let fmt = select::name_format(cfg, profile, &p.pf);
-        let name = template::render(cfg, fmt, &p.tf, self.tick, &resolver);
-        if cache.list_name.as_deref() == Some(name.as_str()) {
-            self.skipped += 1;
-        } else {
-            let text = if name.is_empty() {
-                Text::plain("")
+        // The name in the list. A name that is just the player's own name is no custom name:
+        // the list name is reset, which keeps the server's own look (team colors).
+        if !self.core.is_unsupported("set_list_name") {
+            let fmt = select::name_format(cfg, profile, &p.pf);
+            let rendered = template::render(cfg, fmt, &p.tf, self.tick, &resolver);
+            let want = if rendered == p.tf.player || rendered == markup::escape(&p.tf.player) {
+                String::new()
             } else {
-                self.core.texts.get(&name)
+                rendered
             };
-            match self.call("set_list_name", sink.set_list_name(uuid, &text)) {
-                Outcome::Done => cache.list_name = Some(name),
-                Outcome::Gone => return false,
-                Outcome::Failed => {}
+            // `None`: nothing was set in this session, which is the same as a reset.
+            if cache.list_name.as_deref().unwrap_or("") == want.as_str() {
+                self.skipped += 1;
+            } else {
+                let text = if want.is_empty() {
+                    Text::plain("")
+                } else {
+                    self.core.texts.get(&want)
+                };
+                match self.call("set_list_name", sink.set_list_name(uuid, &text)) {
+                    Outcome::Done => cache.list_name = Some(want),
+                    Outcome::Gone => return false,
+                    Outcome::Failed => {}
+                }
             }
         }
 
         // The place in the list.
         // Without listed groups every player would get the same value: send nothing then.
-        let order = if cfg.sorting.mode == SortMode::Groups && cfg.sorting.groups.is_empty() {
-            0
-        } else {
-            select::sort_order(cfg, &p.pf)
-        };
-        if order == cache.order {
-            self.skipped += 1;
-        } else {
-            match self.call("set_list_order", sink.set_list_order(uuid, order)) {
-                Outcome::Done => cache.order = order,
-                Outcome::Gone => return false,
-                Outcome::Failed => {}
+        if !self.core.is_unsupported("set_list_order") {
+            let order = if cfg.sorting.mode == SortMode::Groups && cfg.sorting.groups.is_empty() {
+                0
+            } else {
+                select::sort_order(cfg, &p.pf)
+            };
+            if order == cache.order {
+                self.skipped += 1;
+            } else {
+                match self.call("set_list_order", sink.set_list_order(uuid, order)) {
+                    Outcome::Done => cache.order = order,
+                    Outcome::Gone => return false,
+                    Outcome::Failed => {}
+                }
             }
         }
 
-        self.sync_hidden(cache, uuid);
-        self.sync_viewer_entries(cache, p, profile);
+        if !self.core.is_unsupported("list_player") {
+            self.sync_hidden(cache, uuid);
+        }
+        let profile_for_entries = if disabled { None } else { profile };
+        if !self.core.is_unsupported("entry") {
+            self.sync_viewer_entries(cache, p, profile_for_entries, disabled);
+        }
         true
     }
 
     /// Unlists hidden players for this viewer and lists them again when they are not hidden.
     fn sync_hidden(&mut self, cache: &mut PlayerCache, viewer: u128) {
+        if self.hidden.is_empty() && cache.unlisted.is_empty() {
+            return;
+        }
         let sink = self.sink;
         let hidden = std::mem::take(&mut self.hidden);
         for h in hidden.iter().copied().filter(|h| *h != viewer) {
@@ -322,8 +442,12 @@ impl Run<'_> {
             if self.over_budget() {
                 break;
             }
-            if let Outcome::Done = self.call("list_player", sink.list_player(viewer, h, false)) {
-                cache.unlisted.insert(h);
+            match self.call("list_player", sink.list_player(viewer, h, false)) {
+                Outcome::Done => {
+                    cache.unlisted.insert(h);
+                }
+                Outcome::Gone => {}
+                Outcome::Failed => {}
             }
         }
         self.hidden = hidden;
@@ -346,12 +470,36 @@ impl Run<'_> {
                 Outcome::Failed => {}
             }
         }
-        // Players that left while unlisted stay in the set (the host keeps the flag when they
-        // join again); only an absurd number of them is cut.
-        if cache.unlisted.len() > 1024 {
+        // The host keeps the flag of players that left and join again, so they stay in the
+        // set; only an absurd number of them is cut.
+        if cache.unlisted.len() > MAX_UNLISTED {
             let online = &self.online;
             cache.unlisted.retain(|h| online.contains(h));
         }
+    }
+
+    /// Forgets an entry of this viewer that is not wanted (any more).
+    fn drop_entry(&mut self, cache: &mut PlayerCache, viewer: u128, id: &str) -> bool {
+        let sink = self.sink;
+        let outcome = match cache.exclusive.get(id) {
+            Some(uuid) => self.call("entry", sink.remove_everyone(*uuid)),
+            // Now a global entry: its audience is everybody and must not lose this viewer.
+            None if self
+                .cfg
+                .entries
+                .iter()
+                .any(|e| e.id == id && e.profiles.is_empty()) =>
+            {
+                Outcome::Done
+            }
+            None => self.call("entry", sink.remove_viewer(viewer, shared_uuid(id))),
+        };
+        if let Outcome::Failed = outcome {
+            return false;
+        }
+        cache.entries.remove(id);
+        cache.exclusive.remove(id);
+        true
     }
 
     /// The entries with profile conditions, sent to this viewer only.
@@ -360,27 +508,57 @@ impl Run<'_> {
         cache: &mut PlayerCache,
         p: &Prepared,
         profile: Option<&Profile>,
+        disabled: bool,
     ) {
         let sink = self.sink;
         let cfg = self.cfg;
         let mut wanted: HashSet<&str> = HashSet::new();
-        for e in select::entries_for(cfg, profile)
-            .into_iter()
-            .filter(|e| !e.profiles.is_empty())
-        {
+        let entries = if disabled {
+            Vec::new()
+        } else {
+            select::entries_for(cfg, profile)
+        };
+        for e in entries.into_iter().filter(|e| !e.profiles.is_empty()) {
             if !wanted.insert(e.id.as_str()) {
                 continue;
+            }
+            let own = self.is_dependent(e, &p.tf);
+            if cache.entries.contains_key(&e.id) && cache.exclusive.contains_key(&e.id) != own {
+                // The entry changed its kind (a new config): start over with it.
+                if !self.drop_entry(cache, p.uuid, &e.id) {
+                    continue;
+                }
             }
             let view = self.entry_view(e, &p.tf, Some(p.uuid));
             if cache.entries.get(&e.id) == Some(&view) {
                 self.skipped += 1;
                 continue;
             }
-            if self.over_budget() {
+            let uuid = if own {
+                exclusive_uuid(&e.id, p.uuid)
+            } else {
+                shared_uuid(&e.id)
+            };
+            if !own && cache.entries.contains_key(&e.id) {
+                // The host entry is shared and its audience got the current view when somebody
+                // else changed it: this viewer only needs to know.
+                let current = lock(&self.core.shared_entries).get(&e.id) == Some(&view);
+                if current {
+                    cache.entries.insert(e.id.clone(), view);
+                    self.skipped += 1;
+                    continue;
+                }
+            }
+            if self.over_budget() || (self.entries_blocked && !cache.entries.contains_key(&e.id)) {
                 continue;
             }
-            let spec = self.spec(&e.id, &view);
+            let spec = self.spec(&e.id, uuid, &view);
             if let Outcome::Done = self.call("entry", sink.entry_viewer(p.uuid, &spec)) {
+                if own {
+                    cache.exclusive.insert(e.id.clone(), uuid);
+                } else {
+                    lock(&self.core.shared_entries).insert(e.id.clone(), view.clone());
+                }
                 cache.entries.insert(e.id.clone(), view);
             }
         }
@@ -394,9 +572,7 @@ impl Run<'_> {
             if self.over_budget() {
                 break;
             }
-            let (_, uuid) = uuid_of(&id);
-            let _ = self.call("entry", sink.remove_viewer(p.uuid, uuid));
-            cache.entries.remove(&id);
+            self.drop_entry(cache, p.uuid, &id);
         }
     }
 }
@@ -411,22 +587,42 @@ fn slow_ttl(slow: &Slow) -> u64 {
     }
 }
 
-/// One render pass. Cheap when nobody is online.
+/// One render pass. Cheap when nobody is online. Passes never overlap: one that starts while
+/// another runs does nothing (the next one picks everything up).
 pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> PassReport {
     let started = Instant::now();
-    let mut online = src.online();
-    online.sort_unstable();
-    online.dedup();
-    core.online.store(online.len(), Ordering::Relaxed);
-    core.begin_pass();
-    if online.is_empty() {
-        core.cursor.store(0, Ordering::Relaxed);
+    if core.stopped.load(Ordering::Acquire) || core.running.swap(true, Ordering::AcqRel) {
         return PassReport {
             complete: true,
             ..PassReport::default()
         };
     }
+    let _guard = PassGuard(core);
+    // Join and leave events from here on are noticed (see `Core::has_left`). The dirty marks
+    // and the config are taken in this order: a config swap marks everything dirty after it
+    // stored the config, so a pass never mixes the old config with a consumed mark.
+    core.begin_pass();
+    let (all, dirty) = core.take_dirty();
+    let resend = core.take_resend();
     let cfg = core.config();
+    core.sweep_previews(now_ms);
+    for uuid in core.take_orphans() {
+        // The host entry is gone for everybody; an error does not matter.
+        let _ = sink.remove_everyone(uuid);
+    }
+    let mut online = src.online();
+    online.sort_unstable();
+    online.dedup();
+    core.online.store(online.len(), Ordering::Relaxed);
+    if online.is_empty() {
+        core.cursor.store(0, Ordering::Relaxed);
+        lock(&core.sent).clear();
+        lock(&core.slow).clear();
+        return PassReport {
+            complete: true,
+            ..PassReport::default()
+        };
+    }
     let online_set: HashSet<u128> = online.iter().copied().collect();
     let srv = match src.stats() {
         Some(s) => s,
@@ -444,10 +640,9 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
 
     // Forget what the server no longer has.
     lock(&core.sent).retain(|k, _| online_set.contains(k));
-    lock(&core.slow).retain(|k, _| online_set.contains(k));
-    let (all, dirty) = core.take_dirty();
     {
         let mut slow = lock(&core.slow);
+        slow.retain(|k, _| online_set.contains(k));
         if all {
             slow.clear();
         } else {
@@ -456,7 +651,6 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
             }
         }
     }
-    let resend = core.take_resend();
 
     // Phase 1: the facts of everybody.
     let needed = select::needed_permissions(&cfg);
@@ -508,6 +702,8 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         hidden_set: hidden.iter().copied().collect(),
         hidden,
         online: online_set,
+        entries_blocked: false,
+        dependent: HashMap::new(),
     };
 
     run.sync_global(&srv);
@@ -521,11 +717,17 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
     };
     let mut next_cursor = 0;
     let mut visited_all = true;
+    let mut unserved: Vec<u128> = Vec::new();
     for k in 0..n {
         let idx = (start + k) % n;
         if k > 0 && run.sent >= run.max {
             visited_all = false;
             next_cursor = idx;
+            unserved.extend(
+                (k..n)
+                    .map(|j| prepared[(start + j) % n].uuid)
+                    .filter(|u| resend.contains(u)),
+            );
             break;
         }
         let p = &prepared[idx];
@@ -533,7 +735,15 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         let alive = run.serve(&mut cache, p, resend.contains(&p.uuid));
         if alive && !core.has_left(p.uuid) {
             lock(&core.sent).insert(p.uuid, cache);
+        } else if !alive {
+            core.add_orphans(cache.exclusive.values().copied());
         }
+    }
+    core.restore_resend(unserved);
+    // Players that joined or left while the pass ran: nothing of the old session stays.
+    for churned in core.churned() {
+        lock(&core.sent).remove(&churned);
+        lock(&core.slow).remove(&churned);
     }
     let complete = visited_all && !run.truncated;
     core.cursor.store(
@@ -570,19 +780,31 @@ pub fn shutdown(core: &Core, sink: &dyn Sink) {
         .into_keys()
         .collect();
     for id in globals {
-        let (_, uuid) = uuid_of(&id);
+        let _ = sink.remove_everyone(shared_uuid(&id));
+    }
+    for uuid in core.take_orphans() {
         let _ = sink.remove_everyone(uuid);
     }
+    let mut shared: HashSet<String> = std::mem::take(&mut *lock(&core.shared_entries))
+        .into_keys()
+        .collect();
     let caches = std::mem::take(&mut *lock(&core.sent));
     for (viewer, cache) in caches {
         for id in cache.entries.keys() {
-            let (_, uuid) = uuid_of(id);
-            let _ = sink.remove_viewer(viewer, uuid);
+            match cache.exclusive.get(id) {
+                Some(uuid) => {
+                    let _ = sink.remove_everyone(*uuid);
+                }
+                None => {
+                    shared.insert(id.clone());
+                    let _ = sink.remove_viewer(viewer, shared_uuid(id));
+                }
+            }
         }
         for target in &cache.unlisted {
             let _ = sink.list_player(viewer, *target, true);
         }
-        if cache.list_name.is_some() {
+        if cache.list_name.as_deref().is_some_and(|n| !n.is_empty()) {
             let _ = sink.set_list_name(viewer, &Text::plain(""));
         }
         if cache.order != 0 {
@@ -593,6 +815,10 @@ pub fn shutdown(core: &Core, sink: &dyn Sink) {
         {
             let _ = sink.tab_list(viewer, &Text::plain(""), &Text::plain(""));
         }
+    }
+    // The shared host entries have no viewers left: free them.
+    for id in shared {
+        let _ = sink.remove_everyone(shared_uuid(&id));
     }
 }
 
@@ -614,10 +840,11 @@ impl SdkSink {
 }
 
 fn map_error(e: soulshale_plugin::Error) -> SinkError {
-    if e.code() == ErrorCode::NotFound {
-        SinkError::NotFound
-    } else {
-        SinkError::Other(e.to_string())
+    match e.code() {
+        ErrorCode::NotFound => SinkError::NotFound,
+        ErrorCode::Unsupported => SinkError::Unsupported,
+        ErrorCode::Limit => SinkError::Limit,
+        _ => SinkError::Other(e.to_string()),
     }
 }
 

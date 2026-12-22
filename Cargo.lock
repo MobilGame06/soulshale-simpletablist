@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "soulshale-simpletablist"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "soulshale-plugin",

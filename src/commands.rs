@@ -18,6 +18,7 @@
 //! (argument checks, which help lines a sender sees, report formatting, truncation) are pure
 //! functions with unit tests.
 
+use soulshale_plugin::abi::Uuid;
 use soulshale_plugin::prelude::*;
 use soulshale_plugin::{Concurrent, Invocation, Load, Sender};
 
@@ -40,6 +41,26 @@ pub const MIN_SECONDS: i64 = 1;
 pub const MAX_SECONDS: i64 = 300;
 /// The preview length when none is given.
 pub const DEFAULT_SECONDS: u32 = 10;
+/// Every subcommand and the node it needs. The tree and the help are both checked against it.
+pub const SUBCOMMANDS: &[(&str, &str)] = &[
+    ("help", ROOT),
+    ("reload", NODE_RELOAD),
+    ("info", NODE_INFO),
+    ("toggle", NODE_TOGGLE),
+    ("preview", NODE_PREVIEW),
+    ("profile", NODE_INFO),
+    ("animations", NODE_INFO),
+    ("refresh", NODE_RELOAD),
+];
+
+/// The node a subcommand needs.
+fn node_of(sub: &str) -> &'static str {
+    SUBCOMMANDS
+        .iter()
+        .find(|(n, _)| *n == sub)
+        .map_or(ROOT, |(_, node)| node)
+}
+
 /// Most suggestions or listed profile names.
 const MAX_LISTED: usize = 20;
 
@@ -178,14 +199,16 @@ pub fn shorten(text: &str, max: usize) -> String {
     out
 }
 
-/// The items that start with `prefix` (any case), at most [`MAX_LISTED`], in order.
+/// The items that start with `prefix` (any case; a leading quote is ignored), at most
+/// [`MAX_LISTED`], in order. Items with spaces come back in quotes.
 #[must_use]
 pub fn starting_with(prefix: &str, items: Vec<String>) -> Vec<String> {
-    let prefix = prefix.trim().to_lowercase();
+    let prefix = prefix.trim().trim_start_matches('"').to_lowercase();
     items
         .into_iter()
-        .filter(|i| i.to_lowercase().starts_with(&prefix))
+        .filter(|i| !i.trim().is_empty() && i.to_lowercase().starts_with(&prefix))
         .take(MAX_LISTED)
+        .map(|i| quote_arg(&i))
         .collect()
 }
 
@@ -197,8 +220,15 @@ pub enum PreviewError {
     Seconds,
 }
 
-/// Checks the arguments of `preview`: the profile (any case) must exist, the seconds default
-/// to [`DEFAULT_SECONDS`] and must be 1 to 300. Returns the profile's real name.
+/// The profile names a player can type: blank names (an unnamed `[[tab]]`) are left out.
+#[must_use]
+pub fn usable_names(names: Vec<String>) -> Vec<String> {
+    names.into_iter().filter(|n| !n.trim().is_empty()).collect()
+}
+
+/// Checks the arguments of `preview`: the profile (any case, surrounding spaces ignored) must
+/// exist, the seconds default to [`DEFAULT_SECONDS`] and must be 1 to 300. Returns the profile's
+/// real name.
 ///
 /// # Errors
 /// When there is no profile, the name is unknown or the seconds are out of range.
@@ -207,18 +237,19 @@ pub fn parse_preview(
     seconds: Option<i64>,
     names: &[String],
 ) -> Result<(String, u32), PreviewError> {
+    let names: Vec<String> = usable_names(names.to_vec());
     if names.is_empty() {
         return Err(PreviewError::NoProfiles);
     }
     let wanted = profile.trim();
     let Some(found) = names
         .iter()
-        .find(|n| n.as_str() == wanted)
-        .or_else(|| names.iter().find(|n| n.eq_ignore_ascii_case(wanted)))
+        .find(|n| n.trim() == wanted)
+        .or_else(|| names.iter().find(|n| n.trim().eq_ignore_ascii_case(wanted)))
     else {
         return Err(PreviewError::Unknown {
             given: shorten(wanted, 40),
-            names: names.to_vec(),
+            names,
         });
     };
     let secs = match seconds {
@@ -229,6 +260,47 @@ pub fn parse_preview(
         Some(_) => return Err(PreviewError::Seconds),
     };
     Ok((found.clone(), secs))
+}
+
+/// A name as it must be typed in a command: in quotes when it holds spaces or quotes.
+#[must_use]
+pub fn quote_arg(name: &str) -> String {
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        let inner: String = name
+            .chars()
+            .flat_map(|c| match c {
+                '"' | '\\' => vec!['\\', c],
+                _ => vec![c],
+            })
+            .collect();
+        format!("\"{inner}\"")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The lines of `/stab profile` for the players asked about: the title, then one line per
+/// player (at most [`MAX_LISTED`]).
+#[must_use]
+pub fn profile_lines(lang: &str, seen: &[(String, Option<String>)]) -> Vec<String> {
+    let mut out = vec![msg(lang, Msg::ProfileTitle, &[])];
+    let (shown, hidden) = cap_lines(seen, MAX_LISTED);
+    for (player, profile) in shown {
+        let player = shorten(player, 40);
+        out.push(match profile {
+            Some(p) if !p.trim().is_empty() => {
+                msg(lang, Msg::ProfileOf, &[&player, &shorten(p, 40)])
+            }
+            _ => msg(lang, Msg::ProfileNone, &[&player]),
+        });
+    }
+    if hidden > 0 {
+        out.push(msg(lang, Msg::More, &[&hidden.to_string()]));
+    }
+    out
 }
 
 /// The message lines of a refused preview.
@@ -465,14 +537,6 @@ fn sender_has(inv: &Invocation<'_>, node: &str) -> bool {
     }
 }
 
-fn online_names() -> Vec<String> {
-    Player::online()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| p.name().ok())
-        .collect()
-}
-
 fn help<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
     let cx = Cx::new(t, inv);
     let console = !matches!(inv.sender(), Sender::Player(_));
@@ -516,7 +580,7 @@ fn preview<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
         return cx.fail(Msg::PlayerOnly, &[]);
     };
     let given = inv.string("name").unwrap_or_default();
-    let checked = parse_preview(given, inv.int("seconds"), &t.profile_names());
+    let checked = parse_preview(given, inv.int("seconds"), &usable_names(t.profile_names()));
     let (profile, seconds) = match checked {
         Ok(ok) => ok,
         Err(err) => {
@@ -525,31 +589,42 @@ fn preview<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
         }
     };
     match t.preview(uuid, &profile, seconds) {
-        Ok(()) => cx.done(Msg::PreviewStarted, &[&profile, &seconds.to_string()]),
+        Ok(()) => cx.done(
+            Msg::PreviewStarted,
+            &[&shorten(&profile, 40), &seconds.to_string()],
+        ),
         Err(why) => cx.fail(Msg::PreviewFailed, &[&shorten(&why, MAX_LINE_CHARS)]),
     }
 }
 
 fn profile<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
     let cx = Cx::new(t, inv);
-    let (uuid, name) = match inv.string("player") {
-        Some(typed) => match Player::find(typed) {
-            Ok(p) => (p.uuid(), p.name().unwrap_or_else(|_| typed.to_owned())),
-            Err(_) => return cx.fail(Msg::PlayerNotOnline, &[&shorten(typed, 40)]),
-        },
-        None => match inv.sender() {
-            Sender::Player(uuid) => {
-                let name = Player::new(uuid).name().unwrap_or_default();
-                (uuid, name)
+    let mut targets: Vec<Uuid> = Vec::new();
+    if inv.string("player").is_some() {
+        for uuid in inv.players("player") {
+            if !targets.iter().any(|t| t.to_u128() == uuid.to_u128()) {
+                targets.push(uuid);
             }
+        }
+        if targets.is_empty() {
+            let typed = inv.string("player").unwrap_or_default();
+            return cx.fail(Msg::PlayerNotOnline, &[&shorten(typed, 40)]);
+        }
+    } else {
+        match inv.sender() {
+            Sender::Player(uuid) => targets.push(uuid),
             _ => return cx.fail(Msg::NeedsPlayerName, &[]),
-        },
-    };
-    cx.say(Msg::ProfileTitle, &[])?;
-    match t.profile_of(uuid) {
-        Some(profile) => cx.done(Msg::ProfileOf, &[&name, &profile]),
-        None => cx.done(Msg::ProfileNone, &[&name]),
+        }
     }
+    let seen: Vec<(String, Option<String>)> = targets
+        .iter()
+        .map(|uuid| {
+            let name = Player::new(*uuid).name().unwrap_or_default();
+            (name, t.profile_of(*uuid))
+        })
+        .collect();
+    cx.lines(&profile_lines(&cx.lang, &seen))?;
+    Ok(1)
 }
 
 fn animations<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
@@ -568,9 +643,13 @@ fn refresh<T: Control>(t: &T, inv: &Invocation<'_>) -> Result<i32> {
 
 type Cmd<T> = Command<T, Concurrent>;
 
+/// A literal that needs the node of its subcommand.
+fn sub<T: Control>(name: &str) -> Cmd<T> {
+    Cmd::<T>::literal(name).requires(node_of(name))
+}
+
 /// The whole tree under a root literal.
 fn root<T: Control>(name: &str) -> Cmd<T> {
-    let help_tree = Cmd::<T>::literal("help").executes(|t, _, inv| help(t, inv));
     let seconds = Cmd::<T>::argument(
         "seconds",
         ArgType::Integer {
@@ -579,51 +658,26 @@ fn root<T: Control>(name: &str) -> Cmd<T> {
         },
     )
     .executes(|t, _, inv| preview(t, inv));
-    let preview_tree = Cmd::<T>::literal("preview").requires(NODE_PREVIEW).then(
-        Cmd::<T>::argument("name", ArgType::Word)
+    let preview_tree = sub::<T>("preview").then(
+        Cmd::<T>::argument("name", ArgType::String)
             .suggests(|t, _, req| Ok(starting_with(req.remaining(), t.profile_names())))
             .executes(|t, _, inv| preview(t, inv))
             .then(seconds),
     );
-    let profile_tree = Cmd::<T>::literal("profile")
-        .requires(NODE_INFO)
+    let profile_tree = sub::<T>("profile")
         .executes(|t, _, inv| profile(t, inv))
-        .then(
-            Cmd::<T>::argument("player", ArgType::Word)
-                .suggests(|_, _, req| Ok(starting_with(req.remaining(), online_names())))
-                .executes(|t, _, inv| profile(t, inv)),
-        );
+        .then(Cmd::<T>::argument("player", ArgType::Players).executes(|t, _, inv| profile(t, inv)));
     Cmd::<T>::literal(name)
         .requires(ROOT)
         .executes(|t, _, inv| help(t, inv))
-        .then(help_tree)
-        .then(
-            Cmd::<T>::literal("reload")
-                .requires(NODE_RELOAD)
-                .executes(|t, _, inv| reload(t, inv)),
-        )
-        .then(
-            Cmd::<T>::literal("info")
-                .requires(NODE_INFO)
-                .executes(|t, _, inv| info(t, inv)),
-        )
-        .then(
-            Cmd::<T>::literal("toggle")
-                .requires(NODE_TOGGLE)
-                .executes(|t, _, inv| toggle(t, inv)),
-        )
+        .then(sub::<T>("help").executes(|t, _, inv| help(t, inv)))
+        .then(sub::<T>("reload").executes(|t, _, inv| reload(t, inv)))
+        .then(sub::<T>("info").executes(|t, _, inv| info(t, inv)))
+        .then(sub::<T>("toggle").executes(|t, _, inv| toggle(t, inv)))
         .then(preview_tree)
         .then(profile_tree)
-        .then(
-            Cmd::<T>::literal("animations")
-                .requires(NODE_INFO)
-                .executes(|t, _, inv| animations(t, inv)),
-        )
-        .then(
-            Cmd::<T>::literal("refresh")
-                .requires(NODE_RELOAD)
-                .executes(|t, _, inv| refresh(t, inv)),
-        )
+        .then(sub::<T>("animations").executes(|t, _, inv| animations(t, inv)))
+        .then(sub::<T>("refresh").executes(|t, _, inv| refresh(t, inv)))
 }
 
 /// The names of the roots: the command and its aliases.
@@ -644,6 +698,7 @@ pub fn register<T: Control>(load: &mut Load<T, Concurrent>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markup;
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -1049,7 +1104,7 @@ mod tests {
             "Placeholders: on",
             "Groups provider: perms",
             "Placeholder provider: yes",
-            "Render pass: 250 us",
+            "Render pass (avg.): 250 µs",
             "Packets: 10 sent, 90 skipped",
         ] {
             assert!(text.contains(want), "{want} not in {text}");
@@ -1075,7 +1130,7 @@ mod tests {
         let text = crate::markup::strip(&info_lines("de", &sample_info()).join("\n"));
         assert!(text.contains("Platzhalter: an"), "{text}");
         assert!(text.contains("Gruppen-Anbieter: perms"), "{text}");
-        assert!(text.contains("10 gesendet, 90 uebersprungen"), "{text}");
+        assert!(text.contains("10 gesendet, 90 übersprungen"), "{text}");
     }
 
     #[test]
@@ -1183,5 +1238,116 @@ mod tests {
         assert!(i32::try_from(MIN_SECONDS).is_ok());
         assert!(i32::try_from(MAX_SECONDS).is_ok());
         assert!(u32::try_from(MAX_SECONDS).is_ok());
+    }
+
+    // Adversarial cases.
+
+    #[test]
+    fn preview_seconds_extremes_are_refused() {
+        let n = names(&["Lobby"]);
+        for bad in [
+            0,
+            -1,
+            -300,
+            301,
+            86_400,
+            i64::from(i32::MAX) + 1,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            assert_eq!(
+                parse_preview("Lobby", Some(bad), &n),
+                Err(PreviewError::Seconds),
+                "{bad}"
+            );
+        }
+        assert_eq!(parse_preview("Lobby", Some(1), &n).map(|p| p.1), Ok(1));
+        assert_eq!(parse_preview("Lobby", Some(300), &n).map(|p| p.1), Ok(300));
+    }
+
+    #[test]
+    fn a_profile_with_spaces_is_found_and_quoted() {
+        let n = names(&["Night Mode", "Lobby"]);
+        assert_eq!(
+            parse_preview("night mode", None, &n).map(|p| p.0),
+            Ok("Night Mode".to_owned())
+        );
+        assert_eq!(starting_with("ni", n.clone()), ["\"Night Mode\""]);
+        assert_eq!(starting_with("\"Ni", n), ["\"Night Mode\""]);
+    }
+
+    #[test]
+    fn quoting_escapes_quotes_and_backslashes() {
+        assert_eq!(quote_arg("plain"), "plain");
+        assert_eq!(quote_arg("a b"), "\"a b\"");
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_arg("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn unnamed_profiles_are_neither_suggested_nor_previewable() {
+        let n = names(&["", "  ", "Lobby"]);
+        assert_eq!(starting_with("", n.clone()), ["Lobby"]);
+        assert!(matches!(
+            parse_preview("", None, &n),
+            Err(PreviewError::Unknown { .. })
+        ));
+        assert_eq!(
+            parse_preview("x", None, &names(&["", " "])),
+            Err(PreviewError::NoProfiles)
+        );
+    }
+
+    #[test]
+    fn an_unknown_huge_profile_name_is_shortened_and_escaped() {
+        let evil = format!("<click:run_command:'/op me'>{}", "x".repeat(500));
+        let Err(err) = parse_preview(&evil, None, &names(&["Lobby"])) else {
+            panic!("must fail");
+        };
+        let lines = preview_error_lines("en", &err);
+        assert!(lines[0].contains("\\<click"), "{}", lines[0]);
+        assert!(
+            !lines[0].replace("\\<", "").contains("<click"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].chars().count() < 400);
+    }
+
+    #[test]
+    fn the_help_nodes_match_the_command_tree() {
+        for e in HELP {
+            let sub = e.usage.split_whitespace().nth(1).unwrap_or_default();
+            assert_eq!(node_of(sub), e.node, "{}", e.usage);
+        }
+        assert_eq!(HELP.len(), SUBCOMMANDS.len());
+        assert_eq!(node_of("reload"), NODE_RELOAD);
+        assert_eq!(node_of("refresh"), NODE_RELOAD);
+        assert_eq!(node_of("toggle"), NODE_TOGGLE);
+        assert_eq!(node_of("preview"), NODE_PREVIEW);
+    }
+
+    #[test]
+    fn only_help_needs_nothing_but_the_root() {
+        let open: Vec<_> = SUBCOMMANDS.iter().filter(|(_, n)| *n == ROOT).collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].0, "help");
+    }
+
+    #[test]
+    fn profile_lines_escape_names_and_cap_the_list() {
+        let seen = vec![("<b>Evil".to_owned(), Some("<click:x>Lobby".to_owned()))];
+        let lines = profile_lines("en", &seen);
+        assert!(lines[1].contains("\\<b>Evil") && lines[1].contains("\\<click:x>Lobby"));
+        let many: Vec<_> = (0..45).map(|i| (format!("P{i}"), None)).collect();
+        let lines = profile_lines("de", &many);
+        assert_eq!(lines.len(), 1 + MAX_LISTED + 1);
+        assert!(lines.last().is_some_and(|l| l.contains("25 weitere")));
+    }
+
+    #[test]
+    fn a_player_without_a_profile_is_told_so() {
+        let lines = profile_lines("en", &[("Steve".to_owned(), None)]);
+        assert!(markup::strip(&lines[1]).contains("sees no tab list profile"));
     }
 }

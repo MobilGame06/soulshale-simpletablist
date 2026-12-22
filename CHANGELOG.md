@@ -31,3 +31,6 @@ First release (1.0.0), built against Soulshale `0.1.0-beta.35` for Minecraft `26
 - Six example presets in `examples/`, English and German messages.
 - Low overhead: one global task and a packet only when the rendered text changed.
 - Validation with limits and warnings; an invalid config is rejected and the old one stays.
+- Command output escapes every name, profile and config message, so none can open a click or
+  hover event. Profile names with spaces can be previewed (in quotes). `/stab profile` takes
+  several players and selectors. Messages in German use real umlauts.

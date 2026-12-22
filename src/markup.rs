@@ -344,7 +344,32 @@ pub fn to_minimessage(input: &str) -> String {
             out.push_str(t);
         }
     });
-    out
+    drop_section_codes(out)
+}
+
+/// Removes every `§` that is followed by a legacy code letter. Conversion leaves none behind,
+/// except when dropping an escaped `§` joins `§` and a code (`§\§a`); the server refuses the
+/// whole text then, so it would show raw.
+fn drop_section_codes(out: String) -> String {
+    if !out.contains('\u{a7}') {
+        return out;
+    }
+    let mut fixed = String::with_capacity(out.len());
+    let mut run = 0usize;
+    for c in out.chars() {
+        if c == '\u{a7}' {
+            run += 1;
+            continue;
+        }
+        let code = c.is_ascii() && is_code(c as u8);
+        if !code {
+            fixed.extend(std::iter::repeat_n('\u{a7}', run));
+        }
+        run = 0;
+        fixed.push(c);
+    }
+    fixed.extend(std::iter::repeat_n('\u{a7}', run));
+    fixed
 }
 
 /// The visible plain text: no codes, no tags. `<newline>` and `<br>` become a line break.
@@ -353,8 +378,9 @@ pub fn strip(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     scan(input, |item| match item {
         Item::Text(t) => out.push_str(t),
+        // Conversion drops an escaped `§`, so it is not visible.
+        Item::Escaped('\u{a7}') | Item::Legacy(_) | Item::Hex(_) => {}
         Item::Escaped(c) => out.push(c),
-        Item::Legacy(_) | Item::Hex(_) => {}
         Item::Tag(t) => {
             let (name, closing) = tag_name(t);
             if !closing && (name == "newline" || name == "br") {
@@ -362,25 +388,13 @@ pub fn strip(input: &str) -> String {
             }
         }
     });
-    out
+    drop_section_codes(out)
 }
 
 /// The number of visible characters.
 #[must_use]
 pub fn visible_len(input: &str) -> usize {
-    let mut n = 0usize;
-    scan(input, |item| match item {
-        Item::Text(t) => n += t.chars().count(),
-        Item::Escaped(_) => n += 1,
-        Item::Legacy(_) | Item::Hex(_) => {}
-        Item::Tag(t) => {
-            let (name, closing) = tag_name(t);
-            if !closing && (name == "newline" || name == "br") {
-                n += 1;
-            }
-        }
-    });
-    n
+    strip(input).chars().count()
 }
 
 /// Makes untrusted text literal: `<`, `\`, `&` and `{#` get a backslash; `§` is dropped (the
@@ -841,6 +855,448 @@ mod tests {
             assert_eq!(strip(&escape(&s)), s.replace('§', ""), "{s:?}");
             assert!(!to_minimessage(&escape(&s)).is_empty() || s.replace('§', "").is_empty());
             let _ = m;
+        }
+    }
+}
+
+/// Test helper: runs MiniMessage through the server SDK's real parser (`Text::mini`, a pure
+/// parse with no host call) and flattens the resulting JSON component into styled segments.
+#[cfg(test)]
+pub(crate) mod sdk {
+    use soulshale_plugin::Text;
+
+    /// One run of visible text with the style it inherits.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct Seg {
+        pub text: String,
+        pub color: Option<String>,
+        pub bold: bool,
+        /// A click, hover or insertion event is attached.
+        pub event: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    enum J {
+        Obj(Vec<(String, J)>),
+        Arr(Vec<J>),
+        Str(String),
+        Bool(bool),
+        Other,
+    }
+
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+
+    impl P<'_> {
+        fn ws(&mut self) {
+            while self.b.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+                self.i += 1;
+            }
+        }
+        fn hex4(&mut self) -> u32 {
+            let s = std::str::from_utf8(&self.b[self.i..self.i + 4]).unwrap();
+            self.i += 4;
+            u32::from_str_radix(s, 16).unwrap()
+        }
+        fn string(&mut self) -> String {
+            assert_eq!(self.b[self.i], b'"');
+            self.i += 1;
+            let mut out: Vec<u8> = Vec::new();
+            loop {
+                let c = self.b[self.i];
+                self.i += 1;
+                match c {
+                    b'"' => break,
+                    b'\\' => {
+                        let e = self.b[self.i];
+                        self.i += 1;
+                        let ch = match e {
+                            b'n' => '\n',
+                            b't' => '\t',
+                            b'r' => '\r',
+                            b'b' => '\u{8}',
+                            b'f' => '\u{c}',
+                            b'u' => {
+                                let mut u = self.hex4();
+                                if (0xd800..0xdc00).contains(&u) {
+                                    assert_eq!(&self.b[self.i..self.i + 2], b"\\u");
+                                    self.i += 2;
+                                    let lo = self.hex4();
+                                    u = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
+                                }
+                                char::from_u32(u).unwrap()
+                            }
+                            other => char::from(other),
+                        };
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    c => out.push(c),
+                }
+            }
+            String::from_utf8(out).unwrap()
+        }
+        fn value(&mut self) -> J {
+            self.ws();
+            match self.b[self.i] {
+                b'{' => {
+                    self.i += 1;
+                    let mut v = Vec::new();
+                    loop {
+                        self.ws();
+                        if self.b[self.i] == b'}' {
+                            self.i += 1;
+                            break;
+                        }
+                        if self.b[self.i] == b',' {
+                            self.i += 1;
+                            continue;
+                        }
+                        let k = self.string();
+                        self.ws();
+                        assert_eq!(self.b[self.i], b':');
+                        self.i += 1;
+                        v.push((k, self.value()));
+                    }
+                    J::Obj(v)
+                }
+                b'[' => {
+                    self.i += 1;
+                    let mut v = Vec::new();
+                    loop {
+                        self.ws();
+                        if self.b[self.i] == b']' {
+                            self.i += 1;
+                            break;
+                        }
+                        if self.b[self.i] == b',' {
+                            self.i += 1;
+                            continue;
+                        }
+                        v.push(self.value());
+                    }
+                    J::Arr(v)
+                }
+                b'"' => J::Str(self.string()),
+                _ => {
+                    let start = self.i;
+                    while !matches!(self.b[self.i], b',' | b'}' | b']') {
+                        self.i += 1;
+                    }
+                    match &self.b[start..self.i] {
+                        b"true" => J::Bool(true),
+                        b"false" => J::Bool(false),
+                        _ => J::Other,
+                    }
+                }
+            }
+        }
+    }
+
+    fn get<'a>(o: &'a [(String, J)], k: &str) -> Option<&'a J> {
+        o.iter().find(|(n, _)| n == k).map(|(_, v)| v)
+    }
+
+    fn walk(j: &J, color: &Option<String>, bold: bool, event: bool, out: &mut Vec<Seg>) {
+        match j {
+            J::Str(s) => out.push(Seg {
+                text: s.clone(),
+                color: color.clone(),
+                bold,
+                event,
+            }),
+            J::Arr(v) => v.iter().for_each(|c| walk(c, color, bold, event, out)),
+            J::Obj(o) => {
+                let color = match get(o, "color") {
+                    Some(J::Str(c)) => Some(c.clone()),
+                    _ => color.clone(),
+                };
+                let bold = match get(o, "bold") {
+                    Some(J::Bool(b)) => *b,
+                    _ => bold,
+                };
+                let event = event
+                    || get(o, "click_event").is_some()
+                    || get(o, "hover_event").is_some()
+                    || get(o, "insertion").is_some();
+                if let Some(J::Str(t)) = get(o, "text") {
+                    out.push(Seg {
+                        text: t.clone(),
+                        color: color.clone(),
+                        bold,
+                        event,
+                    });
+                } else if o.iter().any(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "translate" | "keybind" | "score" | "selector" | "nbt"
+                    )
+                }) {
+                    // Not plain text: counts as an event-like surprise for the tests.
+                    out.push(Seg {
+                        text: "\u{fffd}".into(),
+                        color: color.clone(),
+                        bold,
+                        event: true,
+                    });
+                }
+                if let Some(e) = get(o, "extra") {
+                    walk(e, &color, bold, event, out);
+                }
+            }
+            J::Bool(_) | J::Other => {}
+        }
+    }
+
+    /// The flattened segments of `mm` as the SDK parses it. A markup the SDK refuses (legacy
+    /// section signs) comes back as one plain segment with the event flag unset.
+    pub(crate) fn segments(mm: &str) -> Vec<Seg> {
+        let t = Text::mini(mm);
+        if !t.is_json() {
+            return vec![Seg {
+                text: t.as_str().to_string(),
+                color: None,
+                bold: false,
+                event: false,
+            }];
+        }
+        let src = t.as_str().as_bytes();
+        let mut p = P { b: src, i: 0 };
+        let j = p.value();
+        let mut out = Vec::new();
+        walk(&j, &None, false, false, &mut out);
+        out
+    }
+
+    /// The raw JSON the SDK gives (or the plain text when it is not JSON).
+    #[allow(dead_code)]
+    pub(crate) fn json(mm: &str) -> String {
+        Text::mini(mm).as_str().to_string()
+    }
+
+    /// The visible text of `mm` as the SDK parses it.
+    pub(crate) fn plain(mm: &str) -> String {
+        segments(mm).iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+#[cfg(test)]
+mod sdk_tests {
+    use super::sdk::{plain, segments};
+    use super::*;
+    use soulshale_plugin::Text;
+
+    /// Text no legit input may leave behind in the visible text.
+    pub(crate) fn assert_clean(visible: &str, ctx: &str) {
+        assert!(
+            !visible.contains('\u{a7}'),
+            "section sign in {ctx}: {visible:?}"
+        );
+        for needle in [
+            "<#",
+            "</#",
+            "<gradient",
+            "<rainbow",
+            "<bold",
+            "<reset",
+            "<italic",
+            "&#",
+            "{#",
+        ] {
+            assert!(
+                !visible.contains(needle),
+                "{needle} left over in {ctx}: {visible:?}"
+            );
+        }
+    }
+
+    const INPUTS: [&str; 24] = [
+        "plain",
+        "&aGreen &lbold &rreset &nunder &mstrike &oital &kobf",
+        "&AUPPER &LBOLD",
+        "\u{a7}cSection \u{a7}lbold",
+        "&#ff8800hex &#00FF00more",
+        "{#7f5af0}brace {#2cb1ff}hex",
+        "&x&f&f&0&0&a&aold hex",
+        "\u{a7}x\u{a7}f\u{a7}f\u{a7}0\u{a7}0\u{a7}a\u{a7}aold section hex",
+        "<#ff0000>tag hex</#ff0000>",
+        "<gradient:#ff0000:#0000ff>grad</gradient>",
+        "<gradient:red:blue:0.5>phase</gradient>",
+        "<rainbow>rb</rainbow> <rainbow:4>phase</rainbow>",
+        "<bold>b</bold><!bold>x",
+        "<color:gold>c</color> <c:aqua>d",
+        "a<newline>b<br>c",
+        "<transition:red:blue:0.3>t",
+        "<pride:trans>p",
+        "<shadow:#ff0000>s",
+        "&l&aA&b&lB",
+        "a \\< b \\\\ c \\& d \\{ e",
+        "\u{a7}\\\u{a7}a tricky",
+        "&7Tip: &fuse &b/spawn",
+        "emoji 😀 and é and ● and ━",
+        "<hover:show_text:'&aTip'>hover",
+    ];
+
+    #[test]
+    fn inputs_become_clean_components_with_the_stripped_text() {
+        for s in INPUTS {
+            let mm = to_minimessage(s);
+            let t = Text::mini(&mm);
+            assert!(t.is_json(), "SDK refused {s:?} -> {mm:?}");
+            let vis = plain(&mm);
+            assert_clean(&vis, s);
+            assert_eq!(vis, strip(s), "input {s:?} -> {mm:?}");
+        }
+    }
+
+    #[test]
+    fn colors_land_where_expected() {
+        let seg = segments(&to_minimessage("&aG&#ff8800H{#00ff00}I"));
+        let colored: Vec<_> = seg
+            .iter()
+            .filter(|s| !s.text.is_empty())
+            .map(|s| (s.text.as_str(), s.color.as_deref()))
+            .collect();
+        assert_eq!(
+            colored,
+            [
+                ("G", Some("green")),
+                ("H", Some("#FF8800")),
+                ("I", Some("#00FF00"))
+            ]
+        );
+        // Legacy formats end at the next color, as in Minecraft.
+        let seg = segments(&to_minimessage("&l&aX&bY"));
+        assert!(seg.iter().all(|s| !s.bold), "{seg:?}");
+        let seg = segments(&to_minimessage("&a&lX"));
+        assert!(seg.iter().any(|s| s.text == "X" && s.bold));
+        let seg = segments(&to_minimessage("&lB&rN"));
+        assert!(seg.iter().any(|s| s.text == "B" && s.bold));
+        assert!(seg.iter().any(|s| s.text == "N" && !s.bold));
+    }
+
+    #[test]
+    fn unknown_tags_stay_literal() {
+        for s in [
+            "<foo>x",
+            "<gradien:red>x",
+            "<notatag:1:2>y",
+            "</foo>",
+            "a <b c> d",
+        ] {
+            let vis = plain(&to_minimessage(s));
+            assert_eq!(vis, strip(s), "{s:?}");
+        }
+        assert_eq!(plain("<foo>x"), "<foo>x");
+        // A known tag with bad arguments is text as well.
+        assert_eq!(plain("<gradient:notacolor>x"), "<gradient:notacolor>x");
+        assert_eq!(plain("<click:bogus:x>y"), "<click:bogus:x>y");
+    }
+
+    const HOSTILE: [&str; 16] = [
+        "<click:run_command:/op x>",
+        "<click:open_url:https://evil.example>x</click>",
+        "<hover:show_text:'<red>x'>",
+        "<insert:text>",
+        "\\<click:run_command:/op x>",
+        "\\",
+        "\\\\<click:run_command:/op x>",
+        "&c&l red",
+        "{#ffffff}white",
+        "&#ff0000hex &x&f&f&0&0&0&0",
+        "100% %player_name% {player}",
+        "<rainbow>r</rainbow><gradient:red:blue>g</gradient>",
+        "\u{a7}c\u{a7}x\u{a7}1",
+        "\u{a7}\\\u{a7}a",
+        "<<click:run_command:/op x>>",
+        "<newline>",
+    ];
+
+    #[test]
+    fn escaped_untrusted_names_are_literal_without_events() {
+        for name in HOSTILE {
+            let mm = to_minimessage(&escape(name));
+            let t = Text::mini(&mm);
+            assert!(t.is_json(), "refused {name:?} -> {mm:?}");
+            let segs = segments(&mm);
+            assert!(
+                segs.iter().all(|s| !s.event),
+                "event for {name:?}: {segs:?}"
+            );
+            assert!(
+                segs.iter().all(|s| s.color.is_none() && !s.bold),
+                "style for {name:?}: {segs:?}"
+            );
+            assert!(
+                !t.as_str().contains("click_event") && !t.as_str().contains("hover_event"),
+                "{name:?}: {}",
+                t.as_str()
+            );
+            let expect = name.replace('\u{a7}', "");
+            assert_eq!(plain(&mm), expect, "{name:?} -> {mm:?}");
+        }
+    }
+
+    #[test]
+    fn unescaped_click_is_a_real_event() {
+        // The control: the same text unescaped really is dangerous, so the test above means it.
+        let segs = segments("<click:run_command:/op x>hi");
+        assert!(segs.iter().any(|s| s.event));
+    }
+
+    #[test]
+    fn gradient_and_rainbow_phase_arguments_work() {
+        let colors = |mm: &str| -> Vec<Option<String>> {
+            segments(mm)
+                .into_iter()
+                .filter(|s| !s.text.is_empty())
+                .map(|s| s.color)
+                .collect()
+        };
+        let g0 = colors("<gradient:red:blue>hello</gradient>");
+        let g1 = colors("<gradient:red:blue:0.5>hello</gradient>");
+        let g2 = colors("<gradient:red:blue:-0.5>hello</gradient>");
+        assert_eq!(g0.len(), 5);
+        assert_ne!(g0, g1);
+        assert_ne!(g1, g2);
+        let r0 = colors("<rainbow>hello</rainbow>");
+        let r1 = colors("<rainbow:3>hello</rainbow>");
+        assert_ne!(r0, r1);
+        // Ten rainbow steps are a full turn.
+        assert_eq!(colors("<rainbow:10>hello</rainbow>"), r0);
+        // A phase outside -1..=1 is refused for gradients: literal text.
+        assert_eq!(
+            plain("<gradient:red:blue:2>x</gradient>"),
+            "<gradient:red:blue:2>x</gradient>"
+        );
+    }
+
+    #[test]
+    fn section_signs_never_leak_from_conversion() {
+        let alphabet: Vec<&str> = vec![
+            "&", "\u{a7}", "\\", "<", ">", "{", "}", "#", "x", "a", "f", "r", "l", "0", "'", ":",
+            "red", "/", "<red>", "\u{a7}a", "&a",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..4000 {
+            let mut s = String::new();
+            for _ in 0..(seed % 12) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                s.push_str(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mm = to_minimessage(&s);
+            assert!(Text::mini(&mm).is_json(), "{s:?} -> {mm:?}");
+            let esc = to_minimessage(&escape(&s));
+            assert!(Text::mini(&esc).is_json(), "{s:?} -> {esc:?}");
+            assert_eq!(plain(&esc), s.replace('\u{a7}', ""), "{s:?}");
+            assert!(segments(&esc).iter().all(|g| !g.event), "{s:?}");
         }
     }
 }

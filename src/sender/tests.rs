@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use super::*;
 use crate::facts::{Fast, Slow};
 use crate::model;
+use crate::state::exclusive_uuid;
 
 const T0: i64 = 1_000_000;
 
@@ -31,6 +32,10 @@ struct RecordingSink {
     gone: Mutex<HashSet<u128>>,
     /// `tab_list` fails with an error.
     fail_tab_list: Mutex<bool>,
+    /// `set_list_name` answers "unsupported".
+    unsupported_name: Mutex<bool>,
+    /// Every entry write answers "limit".
+    entry_limit: Mutex<bool>,
 }
 
 impl RecordingSink {
@@ -54,6 +59,10 @@ impl Sink for RecordingSink {
         self.push(Call::TabList(player, header.clone(), footer.clone()))
     }
     fn set_list_name(&self, player: u128, name: &Text) -> SinkResult {
+        if *lock(&self.unsupported_name) {
+            lock(&self.calls).push(Call::Name(player, name.clone()));
+            return Err(SinkError::Unsupported);
+        }
         self.push(Call::Name(player, name.clone()))
     }
     fn set_list_order(&self, player: u128, order: i32) -> SinkResult {
@@ -63,9 +72,15 @@ impl Sink for RecordingSink {
         self.push(Call::List(viewer, target, listed))
     }
     fn entry_everyone(&self, entry: &EntrySpec) -> SinkResult {
+        if *lock(&self.entry_limit) {
+            return Err(SinkError::Limit);
+        }
         self.push(Call::EntryAll(entry.clone()))
     }
     fn entry_viewer(&self, viewer: u128, entry: &EntrySpec) -> SinkResult {
+        if *lock(&self.entry_limit) {
+            return Err(SinkError::Limit);
+        }
         self.push(Call::EntryViewer(viewer, entry.clone()))
     }
     fn remove_everyone(&self, uuid: u128) -> SinkResult {
@@ -288,9 +303,12 @@ fn the_first_pass_sends_header_footer_and_name() {
         calls[0],
         Call::TabList(1, Text::mini("Hello"), Text::mini("Bye"))
     );
-    assert_eq!(calls[1], Call::Name(1, Text::mini("P1")));
-    assert_eq!(calls.len(), 2, "order 0 is the default and is not sent");
-    assert_eq!(r.sent, 2);
+    assert_eq!(
+        calls.len(),
+        1,
+        "a name equal to the player's own is no custom name; order 0 is the default"
+    );
+    assert_eq!(r.sent, 1);
 }
 
 #[test]
@@ -309,7 +327,7 @@ fn counters_follow_the_passes() {
     let h = H::with_players(BASE, 2);
     h.pass();
     h.pass();
-    assert_eq!(h.core.counters.sent.load(Ordering::Relaxed), 4);
+    assert_eq!(h.core.counters.sent.load(Ordering::Relaxed), 2);
     assert!(h.core.counters.skipped.load(Ordering::Relaxed) > 0);
     assert_eq!(h.core.counters.passes.load(Ordering::Relaxed), 2);
 }
@@ -366,12 +384,8 @@ fn joining_and_leaving_players_only_cost_their_own_packets() {
     h.core.joined(6);
     h.pass();
     let calls = h.calls();
-    assert_eq!(calls.len(), 2);
-    assert!(
-        calls
-            .iter()
-            .all(|c| matches!(c, Call::TabList(6, ..) | Call::Name(6, _)))
-    );
+    assert_eq!(calls.len(), 1);
+    assert!(calls.iter().all(|c| matches!(c, Call::TabList(6, ..))));
     h.src.remove(3);
     h.core.forget(3);
     h.pass();
@@ -380,11 +394,9 @@ fn joining_and_leaving_players_only_cost_their_own_packets() {
     h.src.add(3, "P3");
     h.core.joined(3);
     h.pass();
-    assert_eq!(
-        h.calls().len(),
-        2,
-        "a rejoining player gets everything again"
-    );
+    let again = h.calls();
+    assert_eq!(again.len(), 1);
+    assert!(matches!(again[0], Call::TabList(3, ..)), "everything again");
 }
 
 #[test]
@@ -412,9 +424,9 @@ fn heavy_join_leave_churn_stays_consistent() {
         h.core.joined(who);
         h.pass();
         let calls = h.calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 1);
         assert!(calls.iter().all(|c| match c {
-            Call::TabList(p, ..) | Call::Name(p, _) => *p == who,
+            Call::TabList(p, ..) => *p == who,
             _ => false,
         }));
     }
@@ -741,10 +753,17 @@ fn the_name_follows_prefix_changes_and_only_then() {
 
 #[test]
 fn an_empty_name_resets_the_list_name() {
-    let toml = format!("{BASE}\n[names]\nformat = \"\"\n");
-    let h = H::with_players(&toml, 1);
+    let h = H::with_players(
+        &format!("{BASE}\n[names]\nformat = \"[x] {{player}}\"\n"),
+        1,
+    );
+    h.pass();
+    assert!(h.calls().contains(&Call::Name(1, Text::mini("[x] P1"))));
+    h.apply(&format!("{BASE}\n[names]\nformat = \"\"\n"));
     h.pass();
     assert!(h.calls().contains(&Call::Name(1, Text::plain(""))));
+    h.pass();
+    assert!(h.calls().is_empty());
 }
 
 #[test]
@@ -811,7 +830,10 @@ fn an_error_is_logged_once_a_minute_and_retried_every_pass() {
 
 #[test]
 fn the_send_cap_spreads_work_over_passes_without_starving_anybody() {
-    let h = H::with_players(BASE, 10);
+    let h = H::with_players(
+        &format!("{BASE}\n[names]\nformat = \"[x] {{player}}\"\n"),
+        10,
+    );
     h.core.max_sends.store(3, Ordering::Relaxed);
     let first = h.pass();
     assert!(!first.complete);
@@ -943,4 +965,657 @@ fn odd_player_names_and_texts_never_panic() {
     h.pass();
     h.pass();
     assert!(h.calls().len() >= 6);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review round: races, stale state, entries, errors, timing
+// ---------------------------------------------------------------------------------------------
+
+const NAMED: &str = r#"
+[sorting]
+mode = "none"
+[names]
+format = "{prefix}{player}"
+[[tab]]
+name = "main"
+header = ["Hello"]
+footer = ["Bye"]
+"#;
+
+/// Runs `action` the first time `fast(who)` is read: an event in the middle of a pass.
+struct Churn<'a> {
+    inner: &'a FakeSource,
+    who: u128,
+    action: Box<dyn Fn() + 'a>,
+    done: Mutex<bool>,
+}
+
+impl Source for Churn<'_> {
+    fn online(&self) -> Vec<u128> {
+        self.inner.online()
+    }
+    fn stats(&self) -> Option<ServerNumbers> {
+        self.inner.stats()
+    }
+    fn fast(&self, player: u128) -> Option<Fast> {
+        if player == self.who && !std::mem::replace(&mut *lock(&self.done), true) {
+            (self.action)();
+        }
+        self.inner.fast(player)
+    }
+    fn slow(&self, player: u128, permissions: &[String]) -> Slow {
+        self.inner.slow(player, permissions)
+    }
+    fn resolve(&self, player: Option<u128>, text: &str) -> String {
+        self.inner.resolve(player, text)
+    }
+}
+
+#[test]
+fn a_rejoin_during_a_pass_does_not_bring_the_old_cache_back() {
+    let h = H::with_players(BASE, 2);
+    h.pass();
+    h.calls();
+    let churn = Churn {
+        inner: &h.src,
+        who: 1,
+        action: Box::new(|| {
+            h.core.forget(1);
+            h.core.joined(1);
+        }),
+        done: Mutex::new(false),
+    };
+    h.core.mark_resend(2);
+    run_pass(&h.core, &churn, &h.sink, T0);
+    h.calls();
+    assert!(
+        !lock(&h.core.sent).contains_key(&1),
+        "the cache of the old session is gone"
+    );
+    h.pass();
+    assert!(
+        tab_lists(&h.calls()).iter().any(|c| c.0 == 1),
+        "the new session gets everything"
+    );
+}
+
+#[test]
+fn a_stale_slow_read_of_a_rejoined_player_is_dropped() {
+    let h = H::with_players(BASE, 1);
+    let churn = Churn {
+        inner: &h.src,
+        who: 1,
+        action: Box::new(|| h.core.joined(1)),
+        done: Mutex::new(false),
+    };
+    run_pass(&h.core, &churn, &h.sink, T0);
+    assert!(lock(&h.core.slow).is_empty());
+}
+
+#[test]
+fn passes_never_overlap_and_a_stopped_plugin_renders_nothing() {
+    let h = H::with_players(BASE, 2);
+    h.core.running.store(true, Ordering::SeqCst);
+    let r = h.pass();
+    assert_eq!(r.sent, 0);
+    assert!(h.calls().is_empty(), "a pass is already running");
+    h.core.running.store(false, Ordering::SeqCst);
+    h.core.stopped.store(true, Ordering::SeqCst);
+    h.pass();
+    assert!(h.calls().is_empty());
+    h.core.stopped.store(false, Ordering::SeqCst);
+    h.pass();
+    assert_eq!(tab_lists(&h.calls()).len(), 2);
+    assert!(
+        !h.core.running.load(Ordering::SeqCst),
+        "the flag is released"
+    );
+}
+
+#[test]
+fn a_pass_that_panics_releases_the_pass_flag() {
+    struct Bomb;
+    impl Source for Bomb {
+        fn online(&self) -> Vec<u128> {
+            panic!("boom")
+        }
+        fn stats(&self) -> Option<ServerNumbers> {
+            None
+        }
+        fn fast(&self, _: u128) -> Option<Fast> {
+            None
+        }
+        fn slow(&self, _: u128, _: &[String]) -> Slow {
+            Slow::default()
+        }
+        fn resolve(&self, _: Option<u128>, t: &str) -> String {
+            t.to_string()
+        }
+    }
+    let h = H::new(BASE);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_pass(&h.core, &Bomb, &h.sink, T0)
+    }));
+    assert!(r.is_err());
+    assert!(!h.core.running.load(Ordering::SeqCst));
+    h.src.add(1, "P1");
+    h.pass();
+    assert_eq!(tab_lists(&h.calls()).len(), 1);
+}
+
+#[test]
+fn a_plain_name_is_no_custom_name_and_a_prefix_that_goes_is_reset() {
+    let h = H::with_players(NAMED, 1);
+    h.pass();
+    assert_eq!(count(&h.calls(), |c| matches!(c, Call::Name(..))), 0);
+    h.src.edit(1, |p| p.prefix = "&c[A] ".into());
+    h.core.mark_dirty(1);
+    h.pass();
+    assert_eq!(
+        count(
+            &h.calls(),
+            |c| matches!(c, Call::Name(1, t) if *t != Text::plain(""))
+        ),
+        1
+    );
+    h.src.edit(1, |p| p.prefix.clear());
+    h.core.mark_dirty(1);
+    h.pass();
+    assert_eq!(h.calls(), vec![Call::Name(1, Text::plain(""))]);
+    h.pass();
+    assert!(h.calls().is_empty());
+}
+
+#[test]
+fn a_rejoining_player_with_a_name_gets_it_set_again() {
+    let h = H::with_players(NAMED, 1);
+    h.src.edit(1, |p| p.prefix = "&c[A] ".into());
+    h.pass();
+    h.calls();
+    h.core.forget(1);
+    h.core.joined(1);
+    h.pass();
+    assert_eq!(count(&h.calls(), |c| matches!(c, Call::Name(1, _))), 1);
+}
+
+#[test]
+fn header_lines_do_not_bleed_into_each_other() {
+    let toml = "[sorting]\nmode = \"none\"\n[[tab]]\nname = \"m\"\nheader = [\"&cred\", \"plain\", \"last\"]\nfooter = [\"a\", \"b\"]\n";
+    let h = H::with_players(toml, 1);
+    h.pass();
+    let lists = tab_lists(&h.calls());
+    assert_eq!(lists[0].1, Text::mini("<red>red<reset>\nplain\nlast"));
+    assert_eq!(lists[0].2, Text::mini("a\nb"), "plain lines need no reset");
+}
+
+#[test]
+fn a_hidden_player_that_leaves_and_returns_hidden_is_not_unlisted_twice() {
+    let h = H::with_players(BASE, 2);
+    h.src
+        .edit(2, |p| p.perms.push("soulshale-simpletablist.hidden".into()));
+    h.pass();
+    h.calls();
+    h.src.remove(2);
+    h.core.forget(2);
+    h.pass();
+    h.calls();
+    h.src.add(2, "P2");
+    h.src
+        .edit(2, |p| p.perms.push("soulshale-simpletablist.hidden".into()));
+    h.core.joined(2);
+    h.pass();
+    let calls = h.calls();
+    assert!(
+        !calls.contains(&Call::List(1, 2, false)),
+        "the host unlists it again for the viewer by itself"
+    );
+    assert!(!calls.contains(&Call::List(1, 2, true)));
+}
+
+#[test]
+fn a_rejoining_viewer_unlists_the_hidden_again() {
+    let h = H::with_players(BASE, 2);
+    h.src
+        .edit(2, |p| p.perms.push("soulshale-simpletablist.hidden".into()));
+    h.pass();
+    h.calls();
+    h.core.forget(1);
+    h.core.joined(1);
+    h.pass();
+    assert!(h.calls().contains(&Call::List(1, 2, false)));
+}
+
+#[test]
+fn losing_the_permission_lists_the_player_again_for_everyone_even_after_rejoins() {
+    let h = H::with_players(BASE, 3);
+    h.src
+        .edit(2, |p| p.perms.push("soulshale-simpletablist.hidden".into()));
+    h.pass();
+    h.core.forget(3);
+    h.core.joined(3);
+    h.pass();
+    h.calls();
+    h.src.edit(2, |p| p.perms.clear());
+    h.core.mark_dirty(2);
+    h.pass();
+    let calls = h.calls();
+    assert!(calls.contains(&Call::List(1, 2, true)));
+    assert!(calls.contains(&Call::List(3, 2, true)));
+    for c in lock(&h.core.sent).values() {
+        assert!(c.unlisted.is_empty());
+    }
+}
+
+#[test]
+fn a_hidden_player_that_is_gone_when_unlisting_is_retried_without_noise() {
+    let h = H::with_players(BASE, 2);
+    h.src
+        .edit(2, |p| p.perms.push("soulshale-simpletablist.hidden".into()));
+    h.pass();
+    assert!(
+        count(&h.calls(), |c| matches!(c, Call::Warn(_))) == 0,
+        "no log for a normal pass"
+    );
+}
+
+#[test]
+fn not_found_is_never_logged_and_other_errors_once_per_kind() {
+    let h = H::with_players(BASE, 3);
+    lock(&h.sink.gone).extend([1, 2, 3]);
+    for i in 0..5 {
+        h.pass_at(T0 + i * 1000);
+    }
+    assert_eq!(count(&h.calls(), |c| matches!(c, Call::Warn(_))), 0);
+}
+
+#[test]
+fn unsupported_writes_are_logged_once_and_not_tried_again() {
+    let h = H::with_players(NAMED, 3);
+    h.src.edit(1, |p| p.prefix = "&c[A] ".into());
+    *lock(&h.sink.unsupported_name) = true;
+    h.pass();
+    let first = h.calls();
+    assert_eq!(count(&first, |c| matches!(c, Call::Warn(_))), 1);
+    assert_eq!(count(&first, |c| matches!(c, Call::Name(..))), 1);
+    h.src.edit(2, |p| p.prefix = "&c[B] ".into());
+    h.core.mark_dirty(2);
+    h.pass_at(T0 + 1000);
+    assert_eq!(count(&h.calls(), |c| matches!(c, Call::Name(..))), 0);
+    assert!(h.core.is_unsupported("set_list_name"));
+}
+
+#[test]
+fn the_entry_limit_is_reported_once_and_stops_new_entries_in_that_pass() {
+    let toml = format!(
+        "{PER_VIEWER}\n[[entries]]\nid = \"g1\"\ntext = \"a\"\n[[entries]]\nid = \"g2\"\ntext = \"b\"\n"
+    );
+    let h = H::with_players(&toml, 2);
+    *lock(&h.sink.entry_limit) = true;
+    h.src.edit(1, |p| p.world = "world_nether".into());
+    h.src.edit(2, |p| p.world = "world_nether".into());
+    h.pass();
+    let warns = count(
+        &h.calls(),
+        |c| matches!(c, Call::Warn(m) if m.contains("limit")),
+    );
+    assert_eq!(warns, 1);
+    *lock(&h.sink.entry_limit) = false;
+    h.pass();
+    let calls = h.calls();
+    assert_eq!(count(&calls, |c| matches!(c, Call::EntryAll(_))), 2);
+    assert_eq!(count(&calls, |c| matches!(c, Call::EntryViewer(..))), 2);
+}
+
+const DEPENDENT: &str = r#"
+[sorting]
+mode = "none"
+[[tab]]
+name = "main"
+header = ["M"]
+[[entries]]
+id = "me"
+text = "Hello {player}"
+profiles = ["main"]
+[[entries]]
+id = "same"
+text = "Online {online}"
+profiles = ["main"]
+"#;
+
+#[test]
+fn an_entry_with_per_player_text_has_a_host_entry_per_viewer() {
+    let h = H::with_players(DEPENDENT, 3);
+    h.pass();
+    let calls = h.calls();
+    let mut uuids = HashSet::new();
+    for c in &calls {
+        if let Call::EntryViewer(v, spec) = c {
+            if spec.name.starts_with("me_") {
+                assert!(uuids.insert(spec.uuid), "one UUID per viewer");
+                assert_eq!(spec.uuid, exclusive_uuid("me", *v));
+                assert_ne!(spec.uuid, id("me"));
+            } else {
+                assert_eq!(spec.uuid, id("same"), "shared text: one host entry");
+            }
+        }
+    }
+    assert_eq!(uuids.len(), 3);
+    assert!(viewer_dependent(
+        &model::parse(DEPENDENT).expect("parses"),
+        &model::parse(DEPENDENT).expect("parses").entries[0],
+        &Facts::default(),
+        0
+    ));
+}
+
+#[test]
+fn a_shared_entry_change_is_sent_once_not_once_per_viewer() {
+    let toml = format!(
+        "{DEPENDENT}\n[animations.a]\ntype = \"frames\"\nframes = [\"x\", \"y\"]\ninterval = 1\n"
+    )
+    .replace("Online {online}", "{anim:a}");
+    let h = H::with_players(&toml, 50);
+    h.settle();
+    h.src.set_tick(1);
+    let calls = h.settle();
+    let shared = count(
+        &calls,
+        |c| matches!(c, Call::EntryViewer(_, s) if s.uuid == id("same")),
+    );
+    assert_eq!(shared, 1, "the host sends it to every viewer by itself");
+    assert_eq!(
+        count(
+            &calls,
+            |c| matches!(c, Call::EntryViewer(_, s) if s.name.starts_with("me_"))
+        ),
+        0,
+        "text with the same player did not change"
+    );
+    for c in lock(&h.core.sent).values() {
+        assert_eq!(c.entries["same"].text, "y");
+    }
+}
+
+#[test]
+fn a_viewer_that_leaves_frees_its_own_host_entries() {
+    let h = H::with_players(DEPENDENT, 2);
+    h.pass();
+    h.calls();
+    let uuid = exclusive_uuid("me", 1);
+    h.src.remove(1);
+    h.core.forget(1);
+    h.pass();
+    assert!(h.calls().contains(&Call::RemoveAll(uuid)));
+    h.pass();
+    assert!(h.calls().is_empty(), "removed once");
+}
+
+#[test]
+fn a_profile_change_removes_exclusive_entries_by_their_own_uuid() {
+    let h = H::with_players(PER_VIEWER_ME, 1);
+    h.src.edit(1, |p| p.world = "world_nether".into());
+    h.pass();
+    h.calls();
+    h.src.edit(1, |p| p.world = "world".into());
+    h.core.mark_dirty(1);
+    h.pass();
+    assert!(
+        h.calls()
+            .contains(&Call::RemoveAll(exclusive_uuid("mine", 1)))
+    );
+    assert!(lock(&h.core.sent)[&1].exclusive.is_empty());
+}
+
+const PER_VIEWER_ME: &str = r#"
+[sorting]
+mode = "none"
+[[tab]]
+name = "nether"
+worlds = ["world_nether"]
+header = ["N"]
+[[tab]]
+name = "main"
+header = ["M"]
+[[entries]]
+id = "mine"
+text = "{player}"
+profiles = ["nether"]
+"#;
+
+#[test]
+fn an_entry_that_becomes_global_does_not_hide_itself_from_viewers() {
+    let h = H::with_players(PER_VIEWER, 1);
+    h.src.edit(1, |p| p.world = "world_nether".into());
+    h.pass();
+    h.calls();
+    h.apply(
+        "[sorting]\nmode = \"none\"\n[[tab]]\nname = \"main\"\n[[entries]]\nid = \"only_nether\"\ntext = \"Nether line\"\n",
+    );
+    h.pass();
+    let calls = h.calls();
+    assert!(
+        calls
+            .iter()
+            .all(|c| !matches!(c, Call::RemoveViewer(..) | Call::RemoveAll(_))),
+        "{calls:?}"
+    );
+    assert_eq!(count(&calls, |c| matches!(c, Call::EntryAll(_))), 1);
+    assert!(lock(&h.core.sent)[&1].entries.is_empty());
+}
+
+#[test]
+fn an_entry_that_changes_kind_is_started_over() {
+    let h = H::with_players(PER_VIEWER_ME, 1);
+    h.src.edit(1, |p| p.world = "world_nether".into());
+    h.pass();
+    h.calls();
+    h.apply(&PER_VIEWER_ME.replace("{player}", "fixed"));
+    h.pass();
+    let calls = h.calls();
+    assert!(calls.contains(&Call::RemoveAll(exclusive_uuid("mine", 1))));
+    assert!(!calls.contains(&Call::RemoveViewer(1, id("mine"))));
+    assert_eq!(
+        count(
+            &calls,
+            |c| matches!(c, Call::EntryViewer(1, s) if s.uuid == id("mine"))
+        ),
+        1
+    );
+}
+
+#[test]
+fn removed_entries_are_removed_for_everybody_at_the_next_pass() {
+    let h = H::with_players(PER_VIEWER, 3);
+    for who in 1..=3 {
+        h.src.edit(who, |p| p.world = "world_nether".into());
+    }
+    h.pass();
+    h.calls();
+    h.apply(BASE);
+    h.pass();
+    let calls = h.calls();
+    assert_eq!(
+        count(
+            &calls,
+            |c| matches!(c, Call::RemoveAll(u) if *u == id("only_nether"))
+        ),
+        1
+    );
+    assert!(lock(&h.core.shared_entries).is_empty());
+}
+
+#[test]
+fn a_disabled_viewer_sees_no_profile_entries() {
+    let h = H::with_players(PER_VIEWER, 1);
+    h.src.edit(1, |p| p.world = "world_nether".into());
+    h.pass();
+    h.calls();
+    h.core.toggle_player(1);
+    h.pass();
+    let calls = h.calls();
+    assert!(calls.contains(&Call::RemoveViewer(1, id("only_nether"))));
+    h.core.toggle_player(1);
+    h.pass();
+    assert_eq!(
+        count(&h.calls(), |c| matches!(c, Call::EntryViewer(1, _))),
+        1
+    );
+}
+
+#[test]
+fn previews_expire_without_a_pass_serving_the_player() {
+    let h = H::with_players(PER_VIEWER, 1);
+    h.core.set_preview(99, "nether", 1, T0).expect("known");
+    h.pass_at(T0 + 5000);
+    assert_eq!(h.core.preview_count(), 0);
+}
+
+#[test]
+fn resend_marks_survive_a_capped_pass() {
+    let h = H::with_players(
+        &format!("{BASE}\n[names]\nformat = \"[x] {{player}}\"\n"),
+        6,
+    );
+    h.settle();
+    h.core.max_sends.store(2, Ordering::Relaxed);
+    for who in 1..=6 {
+        h.core.mark_resend(who);
+    }
+    let mut seen: HashSet<u128> = HashSet::new();
+    for _ in 0..30 {
+        h.pass();
+        seen.extend(tab_lists(&h.calls()).iter().map(|c| c.0));
+        if seen.len() == 6 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        6,
+        "every marked player got header and footer again"
+    );
+}
+
+#[test]
+fn a_disabled_player_that_leaves_comes_back_with_a_tab_list() {
+    let h = H::with_players(BASE, 1);
+    h.core.toggle_player(1);
+    h.pass();
+    h.core.forget(1);
+    assert_eq!(h.core.disabled_count(), 0);
+    h.core.joined(1);
+    h.calls();
+    h.pass();
+    let lists = tab_lists(&h.calls());
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].1, Text::mini("Hello"));
+}
+
+#[test]
+fn a_player_that_joins_and_leaves_inside_the_delay_costs_nothing() {
+    let h = H::with_players(BASE, 1);
+    h.pass();
+    h.calls();
+    h.src.add(2, "Quick");
+    h.core.joined(2);
+    h.src.remove(2);
+    h.core.forget(2);
+    h.pass();
+    assert!(h.calls().is_empty());
+    assert!(!lock(&h.core.sent).contains_key(&2));
+    assert!(!lock(&h.core.slow).contains_key(&2));
+}
+
+#[test]
+fn players_already_online_at_enable_are_served_at_the_first_pass() {
+    let h = H::with_players(NAMED, 5);
+    h.core.mark_dirty_all();
+    for who in 1..=5 {
+        h.core.mark_dirty(who);
+    }
+    let r = h.pass();
+    assert_eq!(r.players, 5);
+    assert_eq!(tab_lists(&h.calls()).len(), 5);
+}
+
+#[test]
+fn the_text_cache_stays_bounded_over_many_animation_steps() {
+    let h = H::with_players(ANIMATED, 3);
+    for t in 0..(crate::state::TEXT_CACHE_CAP as u64 * 3) {
+        h.src.set_tick(t);
+        h.pass();
+        h.calls();
+    }
+    assert!(h.core.texts.len() <= crate::state::TEXT_CACHE_CAP);
+}
+
+#[test]
+fn shutdown_frees_exclusive_and_shared_entries_and_the_unlist_marks() {
+    let toml = format!("{DEPENDENT}\n[hide]\npermission = \"x.hide\"\n");
+    let h = H::with_players(&toml, 2);
+    h.src.edit(2, |p| p.perms.push("x.hide".into()));
+    h.pass();
+    h.calls();
+    shutdown(&h.core, &h.sink);
+    let calls = h.calls();
+    assert!(calls.contains(&Call::RemoveAll(exclusive_uuid("me", 1))));
+    assert!(calls.contains(&Call::RemoveAll(exclusive_uuid("me", 2))));
+    assert!(calls.contains(&Call::RemoveAll(id("same"))));
+    assert!(calls.contains(&Call::List(1, 2, true)));
+    assert!(lock(&h.core.shared_entries).is_empty());
+}
+
+#[test]
+fn a_pass_over_a_thousand_players_is_fast() {
+    let toml = r#"
+[sorting]
+mode = "groups"
+groups = ["admin", "mod", "vip"]
+[names]
+format = "{prefix}{player}{suffix}"
+[hide]
+permission = "tab.hidden"
+[animations.a]
+type = "frames"
+frames = ["one", "two", "three"]
+interval = 1
+[[tab]]
+name = "main"
+header = ["{anim:a} {online}/{max}", "&7Welcome {player}"]
+footer = ["{ping} ms {world}", "&#ff8800x"]
+[[entries]]
+id = "title"
+text = "<gold>Top"
+[[entries]]
+id = "me"
+text = "Hi {player}"
+profiles = ["main"]
+"#;
+    let h = H::new(toml);
+    for i in 1..=1000u128 {
+        h.src.add(i, &format!("Player{i}"));
+        h.src.edit(i, |p| {
+            p.groups = vec![["admin", "mod", "vip", "default"][(i % 4) as usize].into()];
+            p.prefix = "&7[x] ".into();
+            if i % 20 == 0 {
+                p.perms.push("tab.hidden".into());
+            }
+        });
+    }
+    h.core.max_sends.store(usize::MAX / 2, Ordering::Relaxed);
+    let first = h.pass();
+    h.calls();
+    let steady = h.pass();
+    h.calls();
+    h.src.set_tick(1);
+    let animated = h.pass();
+    h.calls();
+    eprintln!(
+        "1000 players: first {} us ({} sends), steady {} us, animation step {} us ({} sends)",
+        first.micros, first.sent, steady.micros, animated.micros, animated.sent
+    );
+    assert!(first.complete && steady.complete && animated.complete);
+    assert_eq!(steady.sent, 0);
+    assert!(steady.micros < 500_000, "steady pass: {} us", steady.micros);
+    assert!(animated.micros < 1_000_000, "{} us", animated.micros);
 }

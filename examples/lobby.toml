@@ -11,7 +11,8 @@ update_ticks = 2
 type = "typewriter"
 interval = 2
 hold = 20
-text = "<gradient:#ff6ec4:#7873f5>Welcome to the Soulshale lobby</gradient>"
+# One solid color: a gradient inside a typewriter would re-spread over the letters shown so far.
+text = "<#c9a7ff>Welcome to the Soulshale lobby"
 
 [animations.rainbow]
 type = "rainbow"

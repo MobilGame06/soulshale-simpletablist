@@ -1,10 +1,10 @@
 //! The command messages in English and German.
 //!
-//! Every message is a MiniMessage template. `{}` marks an argument; arguments are escaped with
-//! [`crate::markup::escape`] before they are put in, so a player name or a warning from the
-//! config can never open a tag. [`msg`] is pure and needs no server.
-
-use crate::markup::escape;
+//! Every message is a MiniMessage template. `{}` marks an argument; arguments are escaped
+//! before they are put in, so a player name or a warning from the config can never open a tag.
+//! The replies go straight to the host's MiniMessage parser (not through `crate::markup`), so
+//! only `\\` and `<` need escaping here: `crate::markup::escape` would also put a visible
+//! backslash before `&` and `{#`. [`msg`] is pure and needs no server.
 
 /// The tab list's gradient title, the first thing of a header line.
 macro_rules! title {
@@ -74,7 +74,7 @@ messages! {
     // Reload.
     ReloadDone => (
         "<green>Reloaded:</green> <white>{}</white> <gray>profiles,</gray> <white>{}</white> <gray>animations,</gray> <white>{}</white> <gray>entries.</gray>",
-        "<green>Neu geladen:</green> <white>{}</white> <gray>Profile,</gray> <white>{}</white> <gray>Animationen,</gray> <white>{}</white> <gray>Eintraege.</gray>"
+        "<green>Neu geladen:</green> <white>{}</white> <gray>Profile,</gray> <white>{}</white> <gray>Animationen,</gray> <white>{}</white> <gray>Einträge.</gray>"
     ),
     ReloadClean => (
         "<green>No warnings.</green>",
@@ -114,24 +114,24 @@ messages! {
         "{} Ticks ({} s)"
     ),
     PassValue => (
-        "{} us",
-        "{} us"
+        "{} µs",
+        "{} µs"
     ),
     PacketsValue => (
         "{} sent, {} skipped",
-        "{} gesendet, {} uebersprungen"
+        "{} gesendet, {} übersprungen"
     ),
     LabelVersion => ("Version", "Version"),
     LabelProfiles => ("Profiles", "Profile"),
     LabelAnimations => ("Animations", "Animationen"),
-    LabelEntries => ("Entries", "Eintraege"),
-    LabelInterval => ("Update interval", "Aktualisierung"),
+    LabelEntries => ("Entries", "Einträge"),
+    LabelInterval => ("Update interval", "Aktualisierungsintervall"),
     LabelOnline => ("Online", "Online"),
     LabelDisabled => ("Switched off", "Ausgeschaltet"),
     LabelPlaceholders => ("Placeholders", "Platzhalter"),
     LabelGroups => ("Groups provider", "Gruppen-Anbieter"),
     LabelPlaceholderProvider => ("Placeholder provider", "Platzhalter-Anbieter"),
-    LabelPass => ("Render pass", "Render-Durchlauf"),
+    LabelPass => ("Render pass (avg.)", "Durchlauf (Ø)"),
     LabelPackets => ("Packets", "Pakete"),
     OnWord => ("<green>on</green>", "<green>an</green>"),
     OffWord => ("<red>off</red>", "<red>aus</red>"),
@@ -140,21 +140,21 @@ messages! {
     NoneWord => ("<dark_gray>none</dark_gray>", "<dark_gray>keiner</dark_gray>"),
     // Toggle.
     ToggledOn => (
-        "<green>Your tab list is on again.</green>",
-        "<green>Deine Tab-Liste ist wieder an.</green>"
+        "<green>Your custom header and footer are on again.</green>",
+        "<green>Dein eigener Header und Footer sind wieder an.</green>"
     ),
     ToggledOff => (
-        "<red>Your tab list is off.</red> <gray>Use <white>/stab toggle</white> to switch it on.</gray>",
-        "<red>Deine Tab-Liste ist aus.</red> <gray>Mit <white>/stab toggle</white> schaltest du sie wieder an.</gray>"
+        "<red>Your custom header and footer are off.</red> <gray>Use <white>/stab toggle</white> to switch it on.</gray>",
+        "<red>Dein eigener Header und Footer sind aus.</red> <gray>Mit <white>/stab toggle</white> schaltest du sie wieder an.</gray>"
     ),
     PlayerOnly => (
         "<red>Only players can use this command.</red>",
-        "<red>Diesen Befehl koennen nur Spieler benutzen.</red>"
+        "<red>Diesen Befehl können nur Spieler benutzen.</red>"
     ),
     // Preview.
     PreviewStarted => (
         "<green>Previewing</green> <white>{}</white> <gray>for {} seconds.</gray>",
-        "<green>Vorschau von</green> <white>{}</white> <gray>fuer {} Sekunden.</gray>"
+        "<green>Vorschau von</green> <white>{}</white> <gray>für {} Sekunden.</gray>"
     ),
     PreviewFailed => (
         "<red>The preview failed:</red> <gray>{}</gray>",
@@ -162,15 +162,15 @@ messages! {
     ),
     UnknownProfile => (
         "<red>Unknown profile</red> <white>{}</white><red>.</red> <gray>Available: {}</gray>",
-        "<red>Unbekanntes Profil</red> <white>{}</white><red>.</red> <gray>Verfuegbar: {}</gray>"
+        "<red>Unbekanntes Profil</red> <white>{}</white><red>.</red> <gray>Verfügbar: {}</gray>"
     ),
     NoProfiles => (
         "<red>There is no profile to preview.</red>",
-        "<red>Es gibt kein Profil fuer eine Vorschau.</red>"
+        "<red>Es gibt kein Profil für eine Vorschau.</red>"
     ),
     BadSeconds => (
         "<red>The seconds must be a number from {} to {}.</red>",
-        "<red>Die Sekunden muessen eine Zahl von {} bis {} sein.</red>"
+        "<red>Die Sekunden müssen eine Zahl von {} bis {} sein.</red>"
     ),
     // Profile.
     ProfileOf => (
@@ -205,7 +205,7 @@ messages! {
     // Refresh.
     Refreshed => (
         "<green>Every tab list is redrawn at the next pass.</green>",
-        "<green>Alle Tab-Listen werden beim naechsten Durchlauf neu gezeichnet.</green>"
+        "<green>Alle Tab-Listen werden beim nächsten Durchlauf neu gezeichnet.</green>"
     ),
 }
 
@@ -236,6 +236,24 @@ pub fn template(lang: Lang, m: Msg) -> &'static str {
         Lang::En => m.en(),
         Lang::De => m.de(),
     }
+}
+
+/// Escapes text so MiniMessage prints it literally: the backslash is escaped too (otherwise
+/// `\\<click:...>` would become an escaped backslash followed by a live tag) and the section
+/// sign is dropped (a legacy code must not come back through a name).
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\\' | '<' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\u{a7}' => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Puts the escaped `args` into the `{}` of a template, in order. Missing arguments leave the
@@ -375,6 +393,45 @@ mod tests {
         let out = msg("en", Msg::AnimationLine, &["<red>boom</red>"]);
         assert!(out.contains("\\<red>boom\\</red>") || out.contains("\\<red>"));
         assert!(!out.contains("<white><red>"));
+    }
+
+    #[test]
+    fn arguments_cannot_open_click_or_hover_tags() {
+        let evil = "<click:run_command:'/op me'><hover:show_text:'x'>hi";
+        for lang in ["en", "de"] {
+            let out = msg(lang, Msg::ReloadWarning, &[evil]);
+            assert!(out.contains("\\<click:run_command"), "{out}");
+            assert!(out.contains("\\<hover:show_text"), "{out}");
+            assert_eq!(out.matches('<').count(), out.matches("\\<").count() + 4);
+        }
+    }
+
+    #[test]
+    fn a_backslash_cannot_cancel_the_escape() {
+        let out = msg("en", Msg::AnimationLine, &["\\<click:run_command:'/op'>"]);
+        assert!(out.contains("\\\\\\<click"), "{out}");
+    }
+
+    #[test]
+    fn ampersands_and_braces_stay_as_typed() {
+        let out = msg("en", Msg::AnimationLine, &["&6x {#ff0000} {player}"]);
+        assert!(out.contains("&6x {#ff0000} {player}"), "{out}");
+        assert!(!out.contains("\\&"), "{out}");
+    }
+
+    #[test]
+    fn german_uses_real_umlauts() {
+        for &m in Msg::ALL {
+            let de = template(Lang::De, m);
+            for bad in ["ae", "oe", "ue", "Ae", "Oe", "Ue"] {
+                // Allowed: tags and words that really contain the pair.
+                let plain = de.replace("gradient", "").replace("Eintr", "");
+                if bad == "ue" && plain.contains("Quelle") {
+                    continue;
+                }
+                assert!(!plain.contains(bad), "{m:?}: {de}");
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,6 @@
 //! Everything but [`SdkSource`] is pure and unit tested without a server.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use soulshale_plugin::abi::Uuid;
@@ -204,7 +203,8 @@ impl WorldNames {
 /// Skin lookups take a while (network): their state per lower-case player name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SkinState {
-    Pending,
+    /// Requested at this time (ms); asked for again when no answer ever came.
+    Pending(i64),
     Ready(String),
     /// Failed at this time (ms); tried again later.
     Failed(i64),
@@ -220,6 +220,11 @@ pub enum Skin {
     /// Nothing yet and nobody is looking it up: the caller must request it.
     Request,
 }
+
+/// The most skins kept (a config holds at most 64 entries; this only guards against bugs).
+const MAX_SKINS: usize = 256;
+/// The longest skin properties JSON accepted (real ones are about 2 KiB).
+const MAX_PROPERTIES_BYTES: usize = 32 * 1024;
 
 /// Retry a failed skin lookup after this long.
 pub const SKIN_RETRY_MS: i64 = 10 * 60 * 1000;
@@ -239,14 +244,22 @@ impl SkinStore {
         let mut map = lock(&self.map);
         match map.get(&key) {
             None => {
-                map.insert(key, SkinState::Pending);
+                Self::make_room(&mut map);
+                map.insert(key, SkinState::Pending(now_ms));
                 Skin::Request
             }
-            Some(SkinState::Pending) => Skin::Default,
+            Some(SkinState::Pending(at)) => {
+                if now_ms.saturating_sub(*at) >= SKIN_RETRY_MS {
+                    map.insert(key, SkinState::Pending(now_ms));
+                    Skin::Request
+                } else {
+                    Skin::Default
+                }
+            }
             Some(SkinState::Ready(p)) => Skin::Ready(p.clone()),
             Some(SkinState::Failed(at)) => {
                 if now_ms.saturating_sub(*at) >= SKIN_RETRY_MS {
-                    map.insert(key, SkinState::Pending);
+                    map.insert(key, SkinState::Pending(now_ms));
                     Skin::Request
                 } else {
                     Skin::Default
@@ -256,11 +269,26 @@ impl SkinStore {
     }
 
     pub fn set_ready(&self, name: &str, properties: String) {
-        lock(&self.map).insert(name.to_ascii_lowercase(), SkinState::Ready(properties));
+        let mut map = lock(&self.map);
+        Self::make_room(&mut map);
+        map.insert(name.to_ascii_lowercase(), SkinState::Ready(properties));
     }
 
     pub fn set_failed(&self, name: &str, now_ms: i64) {
-        lock(&self.map).insert(name.to_ascii_lowercase(), SkinState::Failed(now_ms));
+        let mut map = lock(&self.map);
+        Self::make_room(&mut map);
+        map.insert(name.to_ascii_lowercase(), SkinState::Failed(now_ms));
+    }
+
+    /// Keeps only the skins of these (lower-case) names: names that left the config go.
+    pub fn retain(&self, names: &HashSet<String>) {
+        lock(&self.map).retain(|k, _| names.contains(k));
+    }
+
+    fn make_room(map: &mut HashMap<String, SkinState>) {
+        if map.len() >= MAX_SKINS {
+            map.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -312,7 +340,7 @@ pub fn extract_properties(json: &str) -> Option<String> {
                     if depth == 0 {
                         let array = &json[start..=i];
                         let inner = array[1..array.len() - 1].trim();
-                        return if inner.is_empty() {
+                        return if inner.is_empty() || array.len() > MAX_PROPERTIES_BYTES {
                             None
                         } else {
                             Some(array.to_string())
@@ -411,9 +439,6 @@ impl Source for SdkSource<'_> {
     fn slow(&self, player: u128, permissions: &[String]) -> Slow {
         let uuid = Uuid::from_u128(player);
         let groups = services::Groups::of(uuid, "").unwrap_or_default();
-        if !groups.is_empty() {
-            self.core.groups_seen.store(true, Ordering::Relaxed);
-        }
         let prefix = services::Groups::prefix(uuid)
             .ok()
             .flatten()
@@ -439,15 +464,11 @@ impl Source for SdkSource<'_> {
     fn resolve(&self, player: Option<u128>, text: &str) -> String {
         let uuid = player.map(Uuid::from_u128);
         let first = services::resolve_placeholders(uuid, text).unwrap_or_else(|_| text.to_string());
-        let second = if first.contains('{') {
+        if first.contains('{') {
             services::resolve_bracket_placeholders(uuid, &first).unwrap_or(first)
         } else {
             first
-        };
-        if second != text {
-            self.core.placeholders_seen.store(true, Ordering::Relaxed);
         }
-        second
     }
 }
 
@@ -639,6 +660,34 @@ mod tests {
         assert_eq!(s.lookup("a", 100 + SKIN_RETRY_MS), Skin::Request);
         assert_eq!(s.lookup("a", 100 + SKIN_RETRY_MS + 1), Skin::Default);
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn a_pending_skin_lookup_that_never_answers_is_asked_again() {
+        let s = SkinStore::new();
+        assert_eq!(s.lookup("a", 0), Skin::Request);
+        assert_eq!(s.lookup("a", SKIN_RETRY_MS - 1), Skin::Default);
+        assert_eq!(s.lookup("a", SKIN_RETRY_MS), Skin::Request);
+    }
+
+    #[test]
+    fn the_skin_store_is_bounded_and_can_be_trimmed() {
+        let s = SkinStore::new();
+        for i in 0..1000 {
+            let _ = s.lookup(&format!("n{i}"), 0);
+            assert!(s.len() <= MAX_SKINS);
+        }
+        s.set_ready("keep", "[1]".into());
+        let keep: HashSet<String> = ["keep".to_string()].into_iter().collect();
+        s.retain(&keep);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.lookup("KEEP", 0), Skin::Ready("[1]".into()));
+    }
+
+    #[test]
+    fn huge_property_lists_are_refused() {
+        let big = format!(r#"{{"properties":[{{"value":"{}"}}]}}"#, "a".repeat(40_000));
+        assert_eq!(extract_properties(&big), None);
     }
 
     #[test]

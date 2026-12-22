@@ -588,12 +588,82 @@ fn anim_refs(text: &str) -> Vec<&str> {
     out
 }
 
+/// Whether `start` reaches itself through `{anim:..}` references in its text or frames.
+fn reaches_itself(cfg: &Config, start: &str) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut todo: Vec<&str> = vec![start];
+    while let Some(n) = todo.pop() {
+        let Some(def) = cfg.animations.get(n) else {
+            continue;
+        };
+        for t in std::iter::once(&def.text).chain(&def.frames) {
+            for r in anim_refs(t) {
+                if r == start {
+                    return true;
+                }
+                if !seen.contains(&r) {
+                    seen.push(r);
+                    todo.push(r);
+                }
+            }
+        }
+    }
+    false
+}
+
 fn valid_color(s: &str) -> bool {
     let s = s.trim();
     match s.strip_prefix('#') {
-        Some(h) => h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()),
+        Some(h) => matches!(h.len(), 3 | 6) && h.bytes().all(|b| b.is_ascii_hexdigit()),
         None => COLOR_NAMES.contains(&s.to_ascii_lowercase().as_str()),
     }
+}
+
+/// Colors darker than this (relative luminance, 0 to 1) vanish on the dark tab list.
+const MIN_LUMINANCE: f64 = 0.05;
+
+/// The relative luminance of a valid color (`#rgb`, `#rrggbb` or a name); `None` otherwise.
+fn luminance(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (r, g, b) = match s.strip_prefix('#') {
+        Some(h) if valid_color(s) => {
+            let v = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
+            if h.len() == 3 {
+                (v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17)
+            } else {
+                (v(0, 2)?, v(2, 2)?, v(4, 2)?)
+            }
+        }
+        Some(_) => return None,
+        None => match s.to_ascii_lowercase().as_str() {
+            "black" => (0x00, 0x00, 0x00),
+            "dark_blue" => (0x00, 0x00, 0xaa),
+            "dark_green" => (0x00, 0xaa, 0x00),
+            "dark_aqua" => (0x00, 0xaa, 0xaa),
+            "dark_red" => (0xaa, 0x00, 0x00),
+            "dark_purple" => (0xaa, 0x00, 0xaa),
+            "gold" => (0xff, 0xaa, 0x00),
+            "gray" | "grey" => (0xaa, 0xaa, 0xaa),
+            "dark_gray" | "dark_grey" => (0x55, 0x55, 0x55),
+            "blue" => (0x55, 0x55, 0xff),
+            "green" => (0x55, 0xff, 0x55),
+            "aqua" => (0x55, 0xff, 0xff),
+            "red" => (0xff, 0x55, 0x55),
+            "light_purple" => (0xff, 0x55, 0xff),
+            "yellow" => (0xff, 0xff, 0x55),
+            "white" => (0xff, 0xff, 0xff),
+            _ => return None,
+        },
+    };
+    let lin = |v: u8| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b))
 }
 
 fn blank_list(list: &[String]) -> bool {
@@ -655,6 +725,15 @@ pub fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // Animations that reach themselves: the text pipeline cuts such a cycle.
+    for name in cfg.animations.keys() {
+        if reaches_itself(cfg, name) {
+            w.push(format!(
+                "animations.{name}: refers to itself through {{anim:..}}, the cycle is cut"
+            ));
+        }
+    }
+
     // Animation definitions.
     for (name, def) in &cfg.animations {
         let p = format!("animations.{name}");
@@ -676,6 +755,10 @@ pub fn validate(cfg: &Config) -> Vec<String> {
             if !valid_color(c) {
                 w.push(format!(
                     "{p}.colors[{i}]: \"{c}\" is not #rrggbb or a color name"
+                ));
+            } else if luminance(c).is_some_and(|l| l < MIN_LUMINANCE) {
+                w.push(format!(
+                    "{p}.colors[{i}]: \"{c}\" is very dark and hard to see on the tab list"
                 ));
             }
         }
@@ -1094,6 +1177,57 @@ text = "{anim:n8}"
     }
 
     #[test]
+    fn dark_animation_colors_are_reported() {
+        let w = warns(
+            "[animations.g]\ntype=\"gradient\"\ntext=\"x\"\ncolors=[\"black\",\"#000\",\"dark_blue\",\"#101010\",\"dark_gray\",\"#7f5af0\",\"gold\"]\n",
+        );
+        for i in 0..4 {
+            assert!(has(&w, &format!("colors[{i}]")), "{i}: {w:?}");
+        }
+        for i in 4..7 {
+            assert!(!has(&w, &format!("colors[{i}]")), "{i}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn animation_cycles_are_reported() {
+        let w = warns(
+            "[animations.a]\nframes=[\"{anim:b}\"]\n[animations.b]\nframes=[\"x {anim:a}\"]\n[animations.c]\nframes=[\"{anim:c}\"]\n[animations.d]\nframes=[\"{anim:a}\"]\n",
+        );
+        for n in ["a", "b", "c"] {
+            assert!(
+                has(&w, &format!("animations.{n}: refers to itself")),
+                "{w:?}"
+            );
+        }
+        assert!(!has(&w, "animations.d: refers"), "{w:?}");
+        assert!(warns(DEFAULT_CONFIG).is_empty());
+    }
+
+    #[test]
+    fn short_hex_colors_are_valid() {
+        assert!(valid_color("#abc"));
+        assert!(valid_color(" #ABC "));
+        assert!(!valid_color("#ab"));
+    }
+
+    #[test]
+    fn shipped_presets_have_readable_colors() {
+        for (name, src) in [
+            ("config.toml", DEFAULT_CONFIG),
+            ("german", include_str!("../examples/german.toml")),
+            ("lobby", include_str!("../examples/lobby.toml")),
+            ("minimal", include_str!("../examples/minimal.toml")),
+            ("modern", include_str!("../examples/modern.toml")),
+            ("staff", include_str!("../examples/staff.toml")),
+            ("survival", include_str!("../examples/survival.toml")),
+        ] {
+            let c = ok(src);
+            assert!(validate(&c).is_empty(), "{name}: {:?}", validate(&c));
+        }
+    }
+
+    #[test]
     fn valid_color_edge_cases() {
         assert!(valid_color("#aBc123"));
         assert!(!valid_color("#"));
@@ -1297,7 +1431,7 @@ text = "Hi"
 interval = 3
 hold = 4
 bounce = true
-colors = ["#112233", "red"]
+colors = ["#7f5af0", "red"]
 width = 8
 [names]
 format = "{player}"
