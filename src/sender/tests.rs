@@ -1619,3 +1619,152 @@ profiles = ["main"]
     assert!(steady.micros < 500_000, "steady pass: {} us", steady.micros);
     assert!(animated.micros < 1_000_000, "{} us", animated.micros);
 }
+
+// ---- the immediate first header and footer on join ----
+
+fn first(h: &H, who: u128) -> bool {
+    first_render(&h.core, &h.src, &h.sink, who, "P", T0)
+}
+
+fn count_tab_lists(calls: &[Call]) -> usize {
+    calls
+        .iter()
+        .filter(|c| matches!(c, Call::TabList(..)))
+        .count()
+}
+
+#[test]
+fn the_first_render_sends_once_and_the_delayed_pass_adds_no_duplicate() {
+    let h = H::with_players(BASE, 1);
+    h.core.joined(1);
+    assert!(first(&h, 1));
+    let calls = h.calls();
+    assert_eq!(count_tab_lists(&calls), 1);
+    assert_eq!(calls.len(), 1, "only header and footer: {calls:?}");
+    h.pass();
+    assert_eq!(
+        count_tab_lists(&h.calls()),
+        0,
+        "identical text is not sent again"
+    );
+}
+
+#[test]
+fn the_delayed_pass_sends_only_what_changed() {
+    let h = H::with_players(
+        r#"
+[sorting]
+mode = "none"
+[[tab]]
+name = "main"
+header = ["Hi {prefix}"]
+footer = ["Bye"]
+"#,
+        1,
+    );
+    h.core.joined(1);
+    assert!(first(&h, 1));
+    h.calls();
+    h.src.edit(1, |p| p.prefix = "VIP".into());
+    h.pass();
+    let calls = h.calls();
+    assert_eq!(count_tab_lists(&calls), 1, "{calls:?}");
+}
+
+#[test]
+fn the_first_render_never_touches_names_order_hiding_or_entries() {
+    let h = H::with_players(
+        r#"
+[sorting]
+mode = "groups"
+groups = ["admin"]
+[names]
+format = "[{player}]"
+[[tab]]
+name = "main"
+header = ["a"]
+footer = ["b"]
+[[entries]]
+id = "x"
+text = "fake"
+"#,
+        1,
+    );
+    h.core.joined(1);
+    assert!(first(&h, 1));
+    let calls = h.calls();
+    assert!(
+        calls.iter().all(|c| matches!(c, Call::TabList(..))),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_world_limited_profile_does_not_match_before_the_world_is_known() {
+    let mut cfg = String::from(BASE);
+    cfg.push_str("[[tab]]\nname = \"w\"\nworlds = [\"world\"]\nheader = [\"W\"]\nfooter = [\"W\"]\npriority = 5\n");
+    let h = H::with_players(&cfg, 1);
+    // the fake source knows the world; make `fast` fail to simulate "unknown at join"
+    h.src.remove(1);
+    h.core.joined(1);
+    assert!(first(&h, 1));
+    let calls = h.calls();
+    match &calls[0] {
+        Call::TabList(_, header, _) => assert_eq!(header, &h.core.texts.get("Hello")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_toggled_off_player_gets_nothing_at_first() {
+    let h = H::with_players(BASE, 1);
+    assert!(!h.core.toggle_player(1));
+    h.core.joined(1);
+    assert!(!first(&h, 1));
+    assert!(h.calls().is_empty());
+}
+
+#[test]
+fn a_gone_player_is_silent_and_a_failure_warns_once() {
+    let h = H::with_players(BASE, 1);
+    lock(&h.sink.gone).insert(1);
+    assert!(!first(&h, 1));
+    assert!(h.calls().is_empty());
+    lock(&h.sink.gone).clear();
+    *lock(&h.sink.fail_tab_list) = true;
+    assert!(!first(&h, 1));
+    assert!(!first(&h, 1));
+    let warns = h
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Warn(_)))
+        .count();
+    assert_eq!(warns, 1);
+}
+
+#[test]
+fn joining_and_leaving_within_the_delay_leaves_nothing_behind() {
+    let h = H::with_players(BASE, 1);
+    h.core.joined(1);
+    assert!(first(&h, 1));
+    h.calls();
+    h.core.forget(1);
+    h.src.remove(1);
+    h.pass();
+    assert!(h.calls().is_empty());
+    assert!(lock(&h.core.sent).is_empty());
+}
+
+#[test]
+fn the_first_render_waits_for_a_running_pass_and_a_stopped_plugin() {
+    let h = H::with_players(BASE, 1);
+    h.core.running.store(true, Ordering::Release);
+    assert!(!first(&h, 1));
+    h.core.running.store(false, Ordering::Release);
+    h.core.stopped.store(true, Ordering::Release);
+    assert!(!first(&h, 1));
+    assert!(h.calls().is_empty());
+    h.core.stopped.store(false, Ordering::Release);
+    assert!(first(&h, 1));
+    assert!(!h.core.running.load(Ordering::Acquire));
+}

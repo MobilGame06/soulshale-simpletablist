@@ -16,7 +16,7 @@ use soulshale_plugin::{
 use crate::control::ReloadReport;
 use crate::facts::SdkSource;
 use crate::model::{self, Config};
-use crate::sender::{SdkSink, run_pass, shutdown};
+use crate::sender::{SdkSink, first_render, run_pass, shutdown};
 use crate::state::{Core, Tab, lock, unix_ms};
 
 /// Ticks to wait after a join before the first render (the groups provider loads the player in
@@ -186,6 +186,19 @@ pub fn run_sdk_pass(core: &Arc<Core>) {
     }
 }
 
+/// Sends the joiner an immediate header and footer (see `sender::first_render`); a panic is
+/// caught and logged. The delayed pass follows anyway.
+pub fn first_render_sdk(core: &Arc<Core>, player: u128, name: &str) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let src = SdkSource::new(core, core.config());
+        let sink = SdkSink::new(core);
+        first_render(core, &src, &sink, player, name, unix_ms());
+    }));
+    if outcome.is_err() {
+        soulshale_plugin::error!("the first tab list render panicked; it is skipped");
+    }
+}
+
 /// Starts the one periodic task and cancels the one that ran before. The new task is
 /// scheduled first and swapped in under the lock, so two racing calls leave exactly one task.
 pub fn start_task(core: &Arc<Core>) -> Result<()> {
@@ -271,7 +284,9 @@ pub fn register(load: &mut Load<Tab, Concurrent>, core: &Arc<Core>) -> Result<()
     }
 
     load.on::<event::PlayerJoin>().handle(|this, _, e| {
-        this.core.joined(e.player().to_u128());
+        let uuid = e.player().to_u128();
+        this.core.joined(uuid);
+        first_render_sdk(&this.core, uuid, e.name());
         schedule_pass(&this.core, JOIN_DELAY_TICKS, true);
         Ok(())
     })?;

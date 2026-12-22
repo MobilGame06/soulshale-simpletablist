@@ -17,8 +17,8 @@ use soulshale_plugin::abi::Uuid;
 use soulshale_plugin::{ErrorCode, OfflinePlayer, Player, PlayerView, TabEntry, Text, scheduler};
 
 use crate::facts::{
-    PlayerResolver, Prepared, ServerNumbers, Skin, SkinStore, Slow, Source, assemble,
-    extract_properties, neutral_facts,
+    Fast, PlayerResolver, Prepared, ServerNumbers, Skin, SkinStore, Slow, Source, assemble,
+    extract_properties, game_mode_name, neutral_facts,
 };
 use crate::markup;
 use crate::model::{Config, CustomEntry, Profile, SortMode};
@@ -770,6 +770,83 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         skipped: run.skipped,
         complete,
         micros,
+    }
+}
+
+/// The first header and footer of a player who just joined, rendered right away from what is
+/// known at that moment: no groups, prefix or suffix (the groups provider has not loaded the
+/// player yet) and no permissions. The world may be unknown too; the profile is then chosen as
+/// for a player in no world, so a profile limited to worlds, groups or a permission does not
+/// match and the default rules apply. The later pass sends only what differs.
+///
+/// Only header and footer are touched (never names, order, hiding or fake entries), through the
+/// same sink and the same diff cache. Nothing is sent for a player who toggled the list off,
+/// while a pass runs (that pass serves the player) or after `disable`. Returns whether a packet
+/// was sent. No lock is held across a sink call.
+pub fn first_render(
+    core: &Core,
+    src: &dyn Source,
+    sink: &dyn Sink,
+    player: u128,
+    name: &str,
+    now_ms: i64,
+) -> bool {
+    if core.stopped.load(Ordering::Acquire) || core.is_disabled(player) {
+        return false;
+    }
+    if core.running.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _guard = PassGuard(core);
+    let cfg = core.config();
+    let fast = src.fast(player).unwrap_or_else(|| Fast {
+        name: name.to_string(),
+        game_mode: game_mode_name(0).to_string(),
+        ping: 0,
+        world: String::new(),
+    });
+    let srv = src.stats().unwrap_or(ServerNumbers {
+        tick: core.fallback_tick.load(Ordering::Relaxed),
+        online: 1,
+        max: 1,
+        tps: None,
+        mspt: None,
+    });
+    let (pf, tf) = assemble(&fast, &Slow::default(), &srv, now_ms);
+    let default_tab = cfg.tab.is_empty().then(Config::default_tab);
+    let preview = core.active_preview(player, now_ms);
+    let profile: Option<&Profile> = preview
+        .as_deref()
+        .and_then(|n| cfg.tab.iter().find(|t| t.name.eq_ignore_ascii_case(n)))
+        .or_else(|| select::pick_profile(&cfg, &pf))
+        .or(default_tab.as_ref());
+    let Some(pr) = profile else {
+        return false;
+    };
+    let resolver = PlayerResolver {
+        source: src,
+        player: Some(player),
+    };
+    let header = render_lines(&cfg, &pr.header, &tf, srv.tick, &resolver);
+    let footer = render_lines(&cfg, &pr.footer, &tf, srv.tick, &resolver);
+    let h = core.texts.get(&header);
+    let f = core.texts.get(&footer);
+    match sink.tab_list(player, &h, &f) {
+        Ok(()) => {
+            let mut sent = lock(&core.sent);
+            let cache = sent.entry(player).or_default();
+            cache.header = Some(header);
+            cache.footer = Some(footer);
+            cache.profile = Some(pr.name.clone());
+            true
+        }
+        Err(SinkError::NotFound | SinkError::Unsupported | SinkError::Limit) => false,
+        Err(SinkError::Other(message)) => {
+            if core.errors.should_log("tab_list", now_ms) {
+                sink.warn(&format!("tab_list failed: {message}"));
+            }
+            false
+        }
     }
 }
 

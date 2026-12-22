@@ -201,7 +201,9 @@ conditions.
 [Limits of the platform](#limits-of-the-platform).
 
 **How often is the list updated?** Every `general.update_ticks` ticks (default 5), and 2 to 3
-ticks after a join, world change, respawn or game mode change. A packet is sent only when the
+ticks after a join, world change, respawn or game mode change. A player who joins also gets a header
+and footer right away, before groups and prefix are loaded, so a slow first join does not leave
+the list empty; the later pass sends only what differs. A packet is sent only when the
 text changed. Groups, prefixes and permissions are re-read every 100 ticks (5 seconds), or at
 once when the groups service reports a change.
 

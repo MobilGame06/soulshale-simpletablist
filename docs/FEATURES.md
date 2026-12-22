@@ -98,7 +98,9 @@ and entry counts and the warnings. See [COMMANDS.md](COMMANDS.md).
 
 A single global task renders all players every `general.update_ticks` ticks (default 5). The
 rendered text is compared with what was last sent, and a packet is sent only when something
-changed. Extra passes run 3 ticks after a join and 2 ticks after a world change, respawn or game
+changed. On join the header and footer are also sent immediately (empty prefix, suffix and group;
+world unknown means profiles limited to worlds, groups or a permission do not match yet); the
+full pass follows 3 ticks later and sends only the difference. Extra passes run 3 ticks after a join and 2 ticks after a world change, respawn or game
 mode change. Group, prefix and permission data is cached for 100 ticks per player. A pass sends
 at most 2000 packets; the rest follows in the next pass, which continues with the players
 not yet reached. `/stab info` shows the smoothed average pass time and how many
