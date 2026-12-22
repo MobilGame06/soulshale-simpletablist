@@ -118,6 +118,45 @@ These tests use in-memory fakes for the server. They measure the plugin's own wo
 diffing, bookkeeping), not the SDK calls, the packets or the client. Real server cost can be
 higher; use `/stab info` on your own server.
 
+## Render cost of 100 players (benchmark)
+
+Measured with the ignored benchmark `src/sender/bench.rs` in a release build on an ordinary
+desktop-class machine, against in-memory fakes (so no SDK calls, and a cheap stand-in for the
+placeholder provider). 100 players spread over the three showcase profiles, animations advancing
+on every pass, steady state (the first 20 passes are not counted), average of 300 passes:
+
+```
+cargo test --release -- --ignored --nocapture bench
+```
+
+| Config (100 players) | Before | After |
+|---|---|---|
+| `examples/showcase.toml`, `update_ticks = 3`, stable pings | 9.1 ms | 6.3 ms |
+| the same, pings change on every pass | 10.2 ms | 7.2 ms |
+| the same with `update_ticks = 1`, stable pings | 6.3 ms | 3.8 ms |
+| the same with `update_ticks = 1`, pings change | 7.5 ms | 4.7 ms |
+| `lobby.toml` | 1.7 ms | 0.7 ms |
+| `modern.toml` | 9.4 ms | 7.5 ms |
+| `german.toml` | 6.5 ms | 5.7 ms |
+| default config | 6.7 ms | 4.5 ms |
+| `minimal.toml`, `staff.toml`, `survival.toml` | 0.3, 0.6, 1.1 ms | 0.3, 0.4, 1.1 ms |
+
+What changed: a header, footer or name line that is the same for every player (no player token
+such as `{player}` or `{ping}`, no `%` placeholder) is rendered once per pass and reused, and an
+animation effect (gradient, rainbow, typewriter, scroll, pulse, blink) without per-player text is
+rendered once per step. The text sent is byte-identical: the unit tests
+`output_is_identical_to_the_unoptimized_pass` (digest of every packet of every preset over 60
+passes) and `memo_render_equals_plain_render_for_every_preset` pin it.
+
+What is left is almost all `Text::mini`, the SDK's MiniMessage parser: about 60 microseconds for
+a typical 500-byte header or footer, paid once per distinct text that is sent. Texts that are
+unique per player (a `%player_level%` in the footer, `{player}` in an animation) cannot share it,
+so a tab with such lines and an animation costs about one parse per player and pass. To lower it:
+raise `update_ticks`, make the animated lines the same for everybody, and keep per-player
+placeholders out of lines that animate. Rendering is not skipped for players whose inputs did not
+change: a host placeholder can change without the plugin noticing, so the result of a text with a
+placeholder is always rendered again.
+
 ## Reading `/stab info`
 
 | Line | Meaning |

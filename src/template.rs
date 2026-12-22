@@ -4,6 +4,7 @@
 //! tokens again. The only exception is an animation frame, which is expanded by design (depth
 //! limit [`MAX_DEPTH`], cycles are cut). Output growth is bounded by [`MAX_OUTPUT`].
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::markup;
@@ -38,6 +39,13 @@ pub struct Facts {
 /// Host placeholders (for example PlaceholderAPI), resolved per player.
 pub trait Resolver {
     fn resolve(&self, text: &str) -> String;
+
+    /// Whether `resolve(text)` may differ from player to player. A text for which this is
+    /// `false` renders the same for everybody, which lets a pass render it once. The default
+    /// is the safe answer.
+    fn per_player(&self, _text: &str) -> bool {
+        true
+    }
 }
 
 /// A resolver that changes nothing.
@@ -47,10 +55,68 @@ impl Resolver for NoResolver {
     fn resolve(&self, text: &str) -> String {
         text.to_string()
     }
+
+    fn per_player(&self, _text: &str) -> bool {
+        false
+    }
+}
+
+/// What one pass has already rendered: lines that came out the same for every player, and
+/// animation effects by step. Valid for one config, one tick and one set of server numbers
+/// (online, max, tps, mspt, time), so a pass makes a fresh one.
+#[derive(Debug, Default)]
+pub struct Memo {
+    lines: HashMap<String, String>,
+    anims: HashMap<(String, u64), String>,
+    /// Lines answered from the memo and lines rendered.
+    pub hits: usize,
+    pub misses: usize,
+}
+
+impl Memo {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// Renders `text` for one player: tokens, animations, placeholders, then MiniMessage.
 pub fn render(cfg: &Config, text: &str, facts: &Facts, tick: u64, r: &dyn Resolver) -> String {
+    render_inner(cfg, text, facts, tick, r, None).0
+}
+
+/// Like [`render`], but a text that does not depend on the player (no player token, no
+/// placeholder for the host) is rendered once per `memo`, and animation effects once per step.
+/// The result is the same as [`render`]'s as long as `facts` differ between calls only in the
+/// player's own fields, and `tick` is the same.
+pub fn render_memo(
+    cfg: &Config,
+    text: &str,
+    facts: &Facts,
+    tick: u64,
+    r: &dyn Resolver,
+    memo: &mut Memo,
+) -> String {
+    if let Some(done) = memo.lines.get(text) {
+        memo.hits += 1;
+        return done.clone();
+    }
+    memo.misses += 1;
+    let (out, dependent) = render_inner(cfg, text, facts, tick, r, Some(&mut *memo));
+    if !dependent {
+        memo.lines.insert(text.to_string(), out.clone());
+    }
+    out
+}
+
+/// The rendered text and whether it depends on the player.
+fn render_inner(
+    cfg: &Config,
+    text: &str,
+    facts: &Facts,
+    tick: u64,
+    r: &dyn Resolver,
+    memo: Option<&mut Memo>,
+) -> (String, bool) {
     let mut ctx = Ctx {
         cfg,
         facts,
@@ -60,10 +126,13 @@ pub fn render(cfg: &Config, text: &str, facts: &Facts, tick: u64, r: &dyn Resolv
         neutralize: cfg.general.placeholders,
         active: Vec::new(),
         budget: MAX_ANIM_CALLS,
+        dependent: false,
+        memo,
     };
     let mut out = String::with_capacity(text.len().min(MAX_OUTPUT) + 16);
     ctx.expand(text, &mut out);
     let mut text = if cfg.general.placeholders {
+        ctx.dependent |= r.per_player(&out);
         r.resolve(&out)
     } else {
         out
@@ -71,7 +140,7 @@ pub fn render(cfg: &Config, text: &str, facts: &Facts, tick: u64, r: &dyn Resolv
     cap_clean(&mut text, MAX_OUTPUT);
     let mut result = markup::to_minimessage(&text);
     cap_clean(&mut result, MAX_OUTPUT);
-    result
+    (result, ctx.dependent)
 }
 
 /// Cuts `s` to `max` bytes (at a character boundary), then drops a tag or color code the cut
@@ -153,6 +222,9 @@ struct Ctx<'a> {
     active: Vec<&'a str>,
     /// `{anim:..}` expansions left for this render (bounds the work a config can cause).
     budget: usize,
+    /// A player's own value or a host placeholder went into the output.
+    dependent: bool,
+    memo: Option<&'a mut Memo>,
 }
 
 impl<'a> Ctx<'a> {
@@ -198,6 +270,12 @@ impl<'a> Ctx<'a> {
     /// Appends the value of `body` (the text between the braces); false when unknown.
     fn token(&mut self, body: &str, out: &mut String) -> bool {
         let f = self.facts;
+        if matches!(
+            body,
+            "player" | "display" | "world" | "ping" | "group" | "prefix" | "suffix" | "gamemode"
+        ) {
+            self.dependent = true;
+        }
         match body {
             "player" => self.untrusted(&f.player, out),
             "display" => self.untrusted(&f.display, out),
@@ -266,19 +344,42 @@ impl<'a> Ctx<'a> {
         } else {
             // The effect works per visible character, so tokens and host placeholders in
             // its text are resolved first. The result is not scanned again.
-            let mut text = String::new();
-            self.expand(&def.text, &mut text);
-            cap(&mut text, MAX_OUTPUT);
-            if self.neutralize {
-                let resolved = self.r.resolve(&text);
-                if resolved != text {
-                    // The final host pass must not rescan what a placeholder produced.
-                    text = resolved.replace('%', "\u{FF05}");
+            let step = crate::anim::step_of(def, self.tick);
+            let cached = self
+                .memo
+                .as_ref()
+                .and_then(|m| m.anims.get(&(key.clone(), step)).cloned());
+            if let Some(done) = cached {
+                out.push_str(&done);
+            } else {
+                let outer = std::mem::replace(&mut self.dependent, false);
+                let budget = self.budget;
+                let mut text = String::new();
+                self.expand(&def.text, &mut text);
+                cap(&mut text, MAX_OUTPUT);
+                if self.neutralize {
+                    self.dependent |= self.r.per_player(&text);
+                    let resolved = self.r.resolve(&text);
+                    if resolved != text {
+                        // The final host pass must not rescan what a placeholder produced.
+                        text = resolved.replace('%', "\u{FF05}");
+                    }
                 }
+                let mut animated = def.clone();
+                animated.text = text;
+                let rendered = crate::anim::render(&animated, self.tick);
+                out.push_str(&rendered);
+                // Only an effect that is the same for everybody and called no other animation
+                // (so it used no more of the budget) can be reused.
+                if !self.dependent
+                    && budget == self.budget
+                    && !def.text.contains("{anim:")
+                    && let Some(m) = self.memo.as_mut()
+                {
+                    m.anims.insert((key.clone(), step), rendered);
+                }
+                self.dependent |= outer;
             }
-            let mut animated = def.clone();
-            animated.text = text;
-            out.push_str(&crate::anim::render(&animated, self.tick));
         }
         self.active.pop();
         true
@@ -1169,6 +1270,129 @@ mod tests {
         assert_eq!(r("{time+7:hh:mm a}"), "02:08 PM");
         assert_eq!(r("{time+5:hh a}"), "12 PM");
         assert_eq!(r("{time-7:hh a}"), "12 AM");
+    }
+
+    /// A resolver that behaves like the host one: it changes `%x%` per player, and only text
+    /// with `%` or `{` is per player.
+    struct PerPlayer(u32);
+
+    impl Resolver for PerPlayer {
+        fn resolve(&self, text: &str) -> String {
+            text.replace("%x%", &format!("p{}", self.0))
+        }
+        fn per_player(&self, text: &str) -> bool {
+            text.contains('%') || text.contains('{')
+        }
+    }
+
+    const PRESETS: &[(&str, &str)] = &[
+        ("modern", include_str!("../examples/modern.toml")),
+        ("minimal", include_str!("../examples/minimal.toml")),
+        ("survival", include_str!("../examples/survival.toml")),
+        ("lobby", include_str!("../examples/lobby.toml")),
+        ("staff", include_str!("../examples/staff.toml")),
+        ("german", include_str!("../examples/german.toml")),
+        ("showcase", include_str!("../examples/showcase.toml")),
+        ("default", model::DEFAULT_CONFIG),
+    ];
+
+    /// Rendering with a memo shared by several players gives what rendering alone gives.
+    #[test]
+    fn memo_render_equals_plain_render_for_every_preset() {
+        for (name, toml) in PRESETS {
+            let cfg = model::parse(toml).unwrap();
+            let mut lines: Vec<&String> = Vec::new();
+            for t in &cfg.tab {
+                lines.extend(t.header.iter().chain(&t.footer));
+                lines.push(&t.name_format);
+            }
+            lines.extend(cfg.entries.iter().map(|e| &e.text));
+            lines.push(&cfg.names.format);
+            lines.extend(cfg.names.groups.values());
+            for tick in (0..400u64).step_by(7) {
+                let mut memo = Memo::new();
+                for who in 0..4u32 {
+                    let mut f = facts();
+                    f.player = format!("Player{who}");
+                    f.ping = 10 + who as i32 * 17;
+                    f.world = if who % 2 == 0 { "world" } else { "nether" }.into();
+                    f.group = ["admin", "default"][who as usize % 2].into();
+                    let r = PerPlayer(who);
+                    for line in &lines {
+                        let plain = render(&cfg, line, &f, tick, &r);
+                        let memoed = render_memo(&cfg, line, &f, tick, &r, &mut memo);
+                        assert_eq!(plain, memoed, "{name} tick {tick} player {who}: {line}");
+                    }
+                }
+                assert!(
+                    memo.hits > 0 || lines.is_empty(),
+                    "{name}: the memo was never used"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_with_a_player_token_or_placeholder_is_never_shared() {
+        let cfg = cfg_with(&[]);
+        let mut memo = Memo::new();
+        for who in 0..3u32 {
+            let mut f = facts();
+            f.player = format!("P{who}");
+            f.ping = who as i32;
+            let r = PerPlayer(who);
+            assert_eq!(
+                render_memo(&cfg, "{player} {ping} %x% {online}", &f, 5, &r, &mut memo),
+                format!("P{who} {who} p{who} 7")
+            );
+            assert_eq!(
+                render_memo(&cfg, "{online}/{max}", &f, 5, &r, &mut memo),
+                "7/100"
+            );
+        }
+        assert_eq!((memo.misses, memo.hits), (4, 2));
+    }
+
+    #[test]
+    fn an_animation_effect_is_rendered_once_per_step_unless_it_is_per_player() {
+        let mut anims = Vec::new();
+        for (n, text) in [
+            ("fixed", "&lHello"),
+            ("mine", "Hi {player}"),
+            ("ph", "%x% you"),
+        ] {
+            anims.push((
+                n,
+                AnimationDef {
+                    kind: AnimKind::Rainbow,
+                    text: text.into(),
+                    interval: 2,
+                    ..AnimationDef::default()
+                },
+            ));
+        }
+        let cfg = cfg_with(&anims);
+        for tick in [4u64, 5, 6] {
+            // A memo is only valid for one tick.
+            let mut memo = Memo::new();
+            for who in 0..3u32 {
+                let mut f = facts();
+                f.player = format!("P{who}");
+                let r = PerPlayer(who);
+                for line in [
+                    "{anim:fixed}",
+                    "x {anim:mine}",
+                    "{anim:ph}!",
+                    "{anim:fixed} {player}",
+                ] {
+                    assert_eq!(
+                        render_memo(&cfg, line, &f, tick, &r, &mut memo),
+                        render(&cfg, line, &f, tick, &r),
+                        "{line} at {tick} for {who}"
+                    );
+                }
+            }
+        }
     }
 
     /// Prints the default preset's tab list as plain text (run with `--nocapture`).

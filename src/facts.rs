@@ -133,6 +133,10 @@ impl Resolver for PlayerResolver<'_> {
         }
         self.source.resolve(self.player, text)
     }
+
+    fn per_player(&self, text: &str) -> bool {
+        text.contains('%') || text.contains('{')
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

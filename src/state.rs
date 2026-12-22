@@ -110,6 +110,8 @@ pub struct Preview {
 pub struct TextCache {
     map: Mutex<HashMap<String, Text>>,
     cap: usize,
+    /// How many texts were parsed (cache misses) so far.
+    parses: AtomicUsize,
 }
 
 impl TextCache {
@@ -117,6 +119,7 @@ impl TextCache {
         Self {
             map: Mutex::new(HashMap::new()),
             cap: cap.max(1),
+            parses: AtomicUsize::new(0),
         }
     }
 
@@ -127,11 +130,17 @@ impl TextCache {
             return t.clone();
         }
         let text = Text::mini(mini);
+        self.parses.fetch_add(1, Ordering::Relaxed);
         if map.len() >= self.cap {
             map.clear();
         }
         map.insert(mini.to_string(), text.clone());
         text
+    }
+
+    /// How many texts were parsed so far (every miss of [`TextCache::get`]).
+    pub fn parses(&self) -> usize {
+        self.parses.load(Ordering::Relaxed)
     }
 
     pub fn len(&self) -> usize {

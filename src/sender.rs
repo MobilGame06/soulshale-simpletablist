@@ -212,6 +212,8 @@ struct Run<'a> {
     entries_blocked: bool,
     /// Whether the text of an entry depends on the viewer, by entry id.
     dependent: HashMap<String, bool>,
+    /// What this pass has rendered for everybody already.
+    memo: RefCell<template::Memo>,
 }
 
 /// Facts that differ in every field a viewer can change (to tell viewer-bound text apart).
@@ -256,12 +258,28 @@ fn render_lines(
     tick: u64,
     r: &dyn template::Resolver,
 ) -> String {
+    render_lines_with(cfg, lines, facts, tick, r, None)
+}
+
+/// [`render_lines`] that renders a line which is the same for every player once, when it is
+/// given the memo of the pass.
+fn render_lines_with(
+    cfg: &Config,
+    lines: &[String],
+    facts: &Facts,
+    tick: u64,
+    r: &dyn template::Resolver,
+    mut memo: Option<&mut template::Memo>,
+) -> String {
     let mut out = String::new();
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        let rendered = template::render(cfg, line, facts, tick, r);
+        let rendered = match memo.as_deref_mut() {
+            Some(m) => template::render_memo(cfg, line, facts, tick, r, m),
+            None => template::render(cfg, line, facts, tick, r),
+        };
         out.push_str(&rendered);
         // A color or format left open in one line must not run into the next.
         if i + 1 < lines.len() && rendered.contains('<') {
@@ -343,7 +361,14 @@ impl Run<'_> {
             source: self.src,
             player,
         };
-        let text = template::render(self.cfg, &e.text, facts, self.tick, &resolver);
+        let text = template::render_memo(
+            self.cfg,
+            &e.text,
+            facts,
+            self.tick,
+            &resolver,
+            &mut self.memo.borrow_mut(),
+        );
         let skin = if e.skin.is_empty() {
             None
         } else {
@@ -461,10 +486,27 @@ impl Run<'_> {
 
         // Header and footer.
         let (header, footer) = match profile {
-            Some(pr) if !disabled => (
-                render_lines(cfg, &pr.header, &p.tf, self.tick, &resolver),
-                render_lines(cfg, &pr.footer, &p.tf, self.tick, &resolver),
-            ),
+            Some(pr) if !disabled => {
+                let mut memo = self.memo.borrow_mut();
+                (
+                    render_lines_with(
+                        cfg,
+                        &pr.header,
+                        &p.tf,
+                        self.tick,
+                        &resolver,
+                        Some(&mut memo),
+                    ),
+                    render_lines_with(
+                        cfg,
+                        &pr.footer,
+                        &p.tf,
+                        self.tick,
+                        &resolver,
+                        Some(&mut memo),
+                    ),
+                )
+            }
             _ => (String::new(), String::new()),
         };
         if self.core.is_unsupported("tab_list") {
@@ -490,7 +532,14 @@ impl Run<'_> {
         // the list name is reset, which keeps the server's own look (team colors).
         if !self.core.is_unsupported("set_list_name") {
             let fmt = select::name_format(cfg, profile, &p.pf);
-            let rendered = template::render(cfg, fmt, &p.tf, self.tick, &resolver);
+            let rendered = template::render_memo(
+                cfg,
+                fmt,
+                &p.tf,
+                self.tick,
+                &resolver,
+                &mut self.memo.borrow_mut(),
+            );
             let want = if rendered == p.tf.player || rendered == markup::escape(&p.tf.player) {
                 String::new()
             } else {
@@ -918,6 +967,7 @@ fn pass_inner(
         online: online_set,
         entries_blocked: false,
         dependent: HashMap::new(),
+        memo: RefCell::new(template::Memo::new()),
     };
 
     run.sync_global(&srv);
@@ -1257,6 +1307,8 @@ impl Sink for SdkSink {
     }
 }
 
+#[cfg(test)]
+mod bench;
 #[cfg(test)]
 mod chaos;
 #[cfg(test)]

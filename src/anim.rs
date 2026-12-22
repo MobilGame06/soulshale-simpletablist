@@ -190,7 +190,7 @@ fn loop_color(colors: &[Rgb], t: f64) -> Rgb {
     }
 }
 
-fn step_of(def: &AnimationDef, tick: u64) -> u64 {
+pub(crate) fn step_of(def: &AnimationDef, tick: u64) -> u64 {
     tick / u64::from(def.interval.max(1))
 }
 

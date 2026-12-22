@@ -1,0 +1,183 @@
+# ============================================================================
+#  Soulshale Simple Tablist - showcase config for the lobby
+#  Shows everything the plugin can do. Reference: docs/CONFIG.md in the repo.
+#  Apply changes with /stab reload.
+# ============================================================================
+
+[general]
+update_ticks = 3          # smooth animations; raise it to save a little work
+placeholders = true       # %perms_...% / %server_...% / %player_...% (soulshale-placeholders)
+language = "en"           # messages of /stab: en or de
+
+# ----------------------------------------------------------------------------
+#  Animations: use them anywhere as {anim:name}
+# ----------------------------------------------------------------------------
+
+# Moving gradient over three colors
+[animations.title]
+type = "gradient"
+text = "&lS O U L S H A L E"
+colors = ["#ff5555", "#ffaa00", "#55ffff", "#aa55ff"]
+interval = 3
+
+# Rainbow that scrolls
+[animations.rainbow]
+type = "rainbow"
+text = "&l~ LOBBY ~"
+interval = 2
+
+# Letter by letter, holds, then erases
+[animations.welcome]
+type = "typewriter"
+text = "&7Welcome, &f{player}&7!"
+interval = 3
+hold = 12
+bounce = true
+
+# A marquee for announcements
+[animations.news]
+type = "scroll"
+text = "  Hey! Use the compass to pick a server  -  have fun!  "
+width = 30
+interval = 2
+colors = ["#55ffff"]
+
+# Smooth pulse between two colors
+[animations.pulse]
+type = "pulse"
+text = "&l> PLAY NOW <"
+colors = ["#55ff55", "#00aa00"]
+interval = 3
+
+# Blinking dot
+[animations.live]
+type = "blink"
+text = "&l●"
+colors = ["#ff5555", "#aa0000"]
+interval = 10
+
+# Plain frames: rotating tips
+[animations.tips]
+type = "frames"
+interval = 80
+frames = [
+  "&e&lTIP &7Open the &fcompass &7to travel between servers.",
+  "&e&lTIP &7Double jump in the air to launch yourself.",
+  "&e&lTIP &7Press &fTab &7to see who is online.",
+  "&e&lTIP &7Your rank colors your name in this list.",
+]
+
+# ----------------------------------------------------------------------------
+#  Names in the list: prefix and suffix come from soulshale-perms
+# ----------------------------------------------------------------------------
+
+[names]
+format = "{prefix}&f{player}{suffix}"
+
+[names.groups]
+admin = "<gradient:#ff5555:#ffaa00><bold>ADMIN</bold></gradient> &f{player}"
+test  = "&b[Test] &f{player}"
+default = "&7{player}"
+
+# ----------------------------------------------------------------------------
+#  Order: first group on top, the rest by name
+# ----------------------------------------------------------------------------
+
+[sorting]
+mode = "groups"
+groups = ["admin", "test", "default"]
+
+# ----------------------------------------------------------------------------
+#  Vanish: players with this permission are not listed for others
+# ----------------------------------------------------------------------------
+
+[hide]
+permission = "soulshale-simpletablist.hidden"
+unlist_all = false
+
+# ----------------------------------------------------------------------------
+#  Tabs. The best match wins: highest priority first.
+# ----------------------------------------------------------------------------
+
+# Staff: needs the permission, shows server health
+[[tab]]
+name = "staff"
+priority = 20
+permission = "soulshale-simpletablist.staff"
+header = [
+  "{anim:title}",
+  "{anim:live} &c&lSTAFF VIEW",
+  "&7Players &f{online}&8/&f{max} &8| &7World &f{world} &8| &7Mode &f{gamemode}",
+]
+footer = [
+  "&7TPS %server_tps_colored% &8| &7MSPT %server_mspt_colored% &8| &7Uptime &f%server_uptime%",
+  "&7Version &f%server_version% &8| &7Ping &f{ping}ms &8| &7{time:HH:mm:ss} UTC",
+  "{anim:news}",
+]
+
+# Creative mode players
+[[tab]]
+name = "creative"
+priority = 10
+game_modes = ["creative"]
+header = [
+  "{anim:rainbow}",
+  "&dYou are in creative mode",
+]
+footer = [
+  "{anim:pulse}",
+  "&7{online} online &8| &7Ping &f{ping}ms",
+]
+
+# Everybody else: the lobby
+[[tab]]
+name = "lobby"
+priority = 0
+header = [
+  "",
+  "{anim:title}",
+  "{anim:rainbow}",
+  "&8&m                              ",
+  "{anim:welcome}",
+  "",
+]
+footer = [
+  "",
+  "&7Online &f%server_online%&8/&f{max} &8| &7Ping &f%player_ping%ms &8| &7Rank &f%perms_primary_group_name%",
+  "&7Health &c%player_health% &8| &7Food &6%player_food_level% &8| &7Level &a%player_level%",
+  "&7Playtime &f%player_playtime_formatted% &8| &7{time:HH:mm} UTC",
+  "&8&m                              ",
+  "{anim:tips}",
+  "{anim:pulse}",
+  "",
+]
+
+# ----------------------------------------------------------------------------
+#  Extra lines in the list (fake players): banners and separators
+# ----------------------------------------------------------------------------
+
+# Top banner with a skin, visible to everybody
+[[entries]]
+id = "banner_top"
+text = "<gradient:#55ffff:#ff55ff>        S O U L S H A L E        </gradient>"
+order = 2000000
+latency = 0
+skin = "Notch"
+
+[[entries]]
+id = "banner_sub"
+text = "&8&m        &r &7{online}&8/&7{max} online &8&m        "
+order = 1999000
+
+# A line only the staff profile shows
+[[entries]]
+id = "staff_note"
+text = "&c&lSTAFF &7- hello {player}, you see the staff tab"
+order = 1998000
+profiles = ["staff"]
+
+# Bottom line
+[[entries]]
+id = "banner_bottom"
+text = "&8&m                    &r &7soulshale.org &8&m                    "
+order = -1000

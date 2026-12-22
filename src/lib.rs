@@ -77,6 +77,7 @@ mod examples_tests {
         ("lobby", include_str!("../examples/lobby.toml")),
         ("staff", include_str!("../examples/staff.toml")),
         ("german", include_str!("../examples/german.toml")),
+        ("showcase", include_str!("../examples/showcase.toml")),
     ];
 
     #[test]
