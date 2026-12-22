@@ -91,3 +91,12 @@ is trusted. Output length is capped (4096 bytes). Unknown tokens stay literal.
 ## Wave 1 (parallel, pure): A markup, B anim, C model, D select, E template, F examples, G SDK
 research (`docs/research/host-sdk.md`).
 ## Wave 2: the host layer, commands, language, live tests with test bots, docs, CI, release.
+
+## Wave 2 (host layer; the SDK facts are verified in docs/research/host-sdk.md)
+
+* H1 core: `src/state.rs` (the plugin type `Tab`, implements `control::Control`), `src/facts.rs`
+  (read players from the SDK), `src/sender.rs` (diff cache, sends header/footer/names/order/fake
+  entries), `src/lifecycle.rs` (events, the one global pass, reload), `src/lib.rs` wiring.
+* H2 commands: `src/commands.rs` (`/stab`, aliases `/simpletablist` and `/tablist`), `src/lang.rs`
+  (en/de messages), only through `control::Control`.
+* H3 docs: README.md, CHANGELOG.md, docs/FEATURES.md, docs/COMMANDS.md.

@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anim;
+pub mod control;
 pub mod markup;
 pub mod model;
 pub mod select;
