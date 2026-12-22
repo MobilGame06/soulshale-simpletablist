@@ -1,0 +1,74 @@
+# survival.toml - a survival server with one tab per world.
+# Shows: [[tab]] blocks chosen by world (overworld, nether, end) with their own colors,
+# live health and food (%player_health%, %player_food_level%), the number of players in the
+# current world (%world_players%), and a tip rotator that changes every 8 seconds.
+# Install: copy to plugins/soulshale-simpletablist/config.toml, then run /stab reload.
+
+[general]
+update_ticks = 5
+placeholders = true
+
+[animations.tips]
+type = "frames"
+interval = 160
+frames = [
+  "&7Tip: &fclaim your land before you build",
+  "&7Tip: &fsleep to skip the night, every vote counts",
+  "&7Tip: &fdo not dig straight down",
+  "&7Tip: &fthe nether is dangerous, bring fire resistance",
+]
+
+[animations.nether]
+type = "pulse"
+interval = 4
+text = "THE NETHER"
+colors = ["#ff3b1f", "#ffb347"]
+
+[names]
+format = "{prefix}{player}{suffix}"
+
+[sorting]
+mode = "groups"
+groups = ["owner", "admin", "mod", "vip", "default"]
+
+[[tab]]
+name = "overworld"
+worlds = ["world"]
+header = ["", "&a&lSURVIVAL", "&7World: &f{world}", ""]
+footer = [
+  "",
+  "&c%player_health% &7health  &6%player_food_level% &7food",
+  "&7In this world: &f%world_players%  &8|  &7Ping: &f{ping}ms",
+  "{anim:tips}",
+  "",
+]
+
+[[tab]]
+name = "nether"
+worlds = ["world_nether"]
+header = ["", "{anim:nether}", "&7Careful, {player}", ""]
+footer = [
+  "",
+  "&c%player_health% &7health  &6%player_food_level% &7food",
+  "&7In the nether: &f%world_players%  &8|  &7Ping: &f{ping}ms",
+  "{anim:tips}",
+  "",
+]
+
+[[tab]]
+name = "end"
+worlds = ["world_the_end"]
+header = ["", "&5&lTHE END", "&7Watch the void", ""]
+footer = [
+  "",
+  "&c%player_health% &7health  &8|  &7Ping: &f{ping}ms",
+  "{anim:tips}",
+  "",
+]
+
+# Fallback for every other world.
+[[tab]]
+name = "other"
+priority = -1
+header = ["", "&a&lSURVIVAL", "&7World: &f{world}", ""]
+footer = ["", "&7Online: &f{online}/{max}", ""]

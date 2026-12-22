@@ -1,0 +1,56 @@
+# modern.toml - the showcase preset.
+# Shows: a moving gradient title, a pulsing footer, a rotating tip line, live stats
+# ({online} {max} {ping} {tps} {mspt} {time:HH:mm}), names built from soulshale-perms
+# (%perms_prefix% / %perms_suffix%) and a group-ordered player list.
+# Install: copy to plugins/soulshale-simpletablist/config.toml, then run /stab reload.
+
+[general]
+update_ticks = 2
+placeholders = true
+language = "en"
+
+[animations.title]
+type = "gradient"
+interval = 2
+text = "SOULSHALE"
+colors = ["#7f5af0", "#2cb1ff", "#2cffc3", "#2cb1ff"]
+
+[animations.pulse]
+type = "pulse"
+interval = 3
+text = "Have fun and play fair"
+colors = ["#6b6f85", "#ffffff"]
+
+[animations.tip]
+type = "frames"
+interval = 100
+frames = [
+  "&7Tip: &fuse &b/spawn &fto get back to safety",
+  "&7Tip: &fread the rules with &b/rules",
+  "&7Tip: &fvote for rewards with &b/vote",
+]
+
+[names]
+format = "{prefix}{player}{suffix}"
+
+[sorting]
+mode = "groups"
+groups = ["owner", "admin", "mod", "helper", "vip", "default"]
+
+[[tab]]
+name = "default"
+header = [
+  "",
+  "{anim:title}",
+  "&8&m                              ",
+  "&7Welcome back, &f{player}&7!",
+  "",
+]
+footer = [
+  "",
+  "&7Online &f{online}&8/&f{max}  &8|  &7Ping &f{ping}ms  &8|  &7TPS &f{tps}",
+  "&7World &f{world}  &8|  &7Time &f{time:HH:mm}",
+  "{anim:pulse}",
+  "{anim:tip}",
+  "",
+]

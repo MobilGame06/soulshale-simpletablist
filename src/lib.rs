@@ -11,3 +11,26 @@ pub mod markup;
 pub mod model;
 pub mod select;
 pub mod template;
+
+#[cfg(test)]
+mod examples_tests {
+    use crate::model::{parse, validate};
+
+    const PRESETS: &[(&str, &str)] = &[
+        ("modern", include_str!("../examples/modern.toml")),
+        ("minimal", include_str!("../examples/minimal.toml")),
+        ("survival", include_str!("../examples/survival.toml")),
+        ("lobby", include_str!("../examples/lobby.toml")),
+        ("staff", include_str!("../examples/staff.toml")),
+        ("german", include_str!("../examples/german.toml")),
+    ];
+
+    #[test]
+    fn every_preset_parses_without_errors_or_warnings() {
+        for (name, text) in PRESETS {
+            let cfg = parse(text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let warnings = validate(&cfg);
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+        }
+    }
+}

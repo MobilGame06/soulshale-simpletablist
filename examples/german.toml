@@ -1,0 +1,47 @@
+# german.toml - the modern preset with German texts.
+# Shows: a German header and footer, a German tip rotator, a gradient title, and the
+# plugin's own messages in German (language = "de"). The rank comes from soulshale-perms.
+# Install: copy to plugins/soulshale-simpletablist/config.toml, then run /stab reload.
+
+[general]
+update_ticks = 5
+language = "de"
+
+[animations.titel]
+type = "gradient"
+interval = 2
+text = "SOULSHALE"
+colors = ["#f7b733", "#fc4a1a", "#f7b733"]
+
+[animations.tipps]
+type = "frames"
+interval = 120
+frames = [
+  "&7Tipp: &fmit &b/spawn &fkommst du zurueck zum Start",
+  "&7Tipp: &flies die Regeln mit &b/regeln",
+  "&7Tipp: &fstimme ab mit &b/vote &ffuer Belohnungen",
+]
+
+[names]
+format = "{prefix}{player}{suffix}"
+
+[sorting]
+mode = "groups"
+groups = ["owner", "admin", "mod", "helper", "vip", "default"]
+
+[[tab]]
+name = "standard"
+header = [
+  "",
+  "{anim:titel}",
+  "&7Willkommen, &f{player}&7!",
+  "&7Dein Rang: &f%perms_primary_group_name%",
+  "",
+]
+footer = [
+  "",
+  "&7Spieler online: &f{online}&8/&f{max}  &8|  &7Ping: &f{ping}ms",
+  "&7Welt: &f{world}  &8|  &7Uhrzeit: &f{time:HH:mm}",
+  "{anim:tipps}",
+  "",
+]

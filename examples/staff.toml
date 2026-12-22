@@ -1,0 +1,44 @@
+# staff.toml - a normal tab for everyone and a richer one for staff.
+# Shows: a [[tab]] block that only matches players with the permission
+# "soulshale-simpletablist.staff" and a higher priority, so staff see tps, mspt, their
+# gamemode and the world; everybody else sees the public tab. Also hides vanished players
+# (permission soulshale-simpletablist.hidden) and takes ranks from soulshale-perms.
+# Grant the permission with soulshale-perms, for example to the "mod" group.
+# Install: copy to plugins/soulshale-simpletablist/config.toml, then run /stab reload.
+
+[general]
+update_ticks = 5
+
+[hide]
+permission = "soulshale-simpletablist.hidden"
+
+[animations.staff]
+type = "pulse"
+interval = 4
+text = "STAFF MODE"
+colors = ["#ff4d4d", "#ffd24d"]
+
+[names]
+format = "{prefix}{player}{suffix}"
+
+[sorting]
+mode = "groups"
+groups = ["owner", "admin", "mod", "helper", "default"]
+
+[[tab]]
+name = "public"
+priority = 0
+header = ["", "&b&lSoulshale", "&7{online}/{max} online", ""]
+footer = ["", "&7Ping: &f{ping}ms", ""]
+
+[[tab]]
+name = "staff"
+priority = 100
+permission = "soulshale-simpletablist.staff"
+header = ["", "{anim:staff}", "&7Rank: &f%perms_primary_group_name%  &8|  &7Mode: &f{gamemode}", ""]
+footer = [
+  "",
+  "&7TPS &f{tps}  &8|  &7MSPT &f{mspt}  &8|  &7Ping &f{ping}ms",
+  "&7World &f{world}  &8|  &7Online &f{online}/{max}",
+  "",
+]

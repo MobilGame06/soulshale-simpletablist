@@ -1,0 +1,122 @@
+# ============================================================================
+#  Soulshale Simple Tablist - config.toml
+#  Full reference: docs/CONFIG.md
+#
+#  Text supports legacy codes (&a, &l), hex colors (&#7f5af0, <#7f5af0>),
+#  MiniMessage tags (<gradient:#7f5af0:#2cb1ff>, <rainbow>, <bold>, ...),
+#  built-in tokens and your own animations:
+#    {player} {display} {world} {online} {max} {ping} {group} {prefix}
+#    {suffix} {gamemode} {mspt} {tps} {time:HH:mm}
+#    {anim:name}   an animation from [animations.name]
+#  With the placeholder service enabled, %ns_params% placeholders work too.
+#  Changes are picked up with /tablist reload.
+# ============================================================================
+
+[general]
+# How often the tab list is rendered and sent, in ticks (1-200; 20 ticks = 1 s).
+# Out-of-range values are clamped and reported as a warning.
+update_ticks = 5
+# Resolve placeholders from other plugins (needs a placeholder provider).
+placeholders = true
+# Language of the plugin's own messages: "en" or "de".
+language = "en"
+
+# ----------------------------------------------------------------------------
+#  Animations - use them anywhere as {anim:name}
+#  types: frames, typewriter, scroll, gradient, rainbow, pulse, blink
+#  interval = ticks per step (1-1200)
+# ----------------------------------------------------------------------------
+
+# A gradient that slides back and forth over the title.
+[animations.title]
+type = "gradient"
+text = "<bold>SOULSHALE</bold>"
+colors = ["#7f5af0", "#2cb1ff", "#00e0b8"]
+interval = 2
+bounce = true
+
+# A rotating tip line: one frame every 5 seconds.
+[animations.tip]
+type = "frames"
+interval = 100
+frames = [
+  '<dark_gray>Tip: <gray>Use <white>/tablist</white> to see what is available',
+  '<dark_gray>Tip: <gray>Be kind - <white>everyone</white> builds here',
+  '<dark_gray>Tip: <gray>Found a bug? Tell a <white>moderator</white>',
+]
+
+# A softly pulsing status dot.
+[animations.live]
+type = "pulse"
+text = "●"
+colors = ["#00e0b8", "#0b6e5c"]
+interval = 4
+
+# ----------------------------------------------------------------------------
+#  Names in the list
+# ----------------------------------------------------------------------------
+[names]
+# {prefix} and {suffix} come from your permission plugin.
+format = "{prefix}{player}{suffix}"
+
+# Own format per group (group name, case-insensitive):
+# [names.groups]
+# owner = "<red><bold>OWNER</bold> {player}"
+
+# ----------------------------------------------------------------------------
+#  Sorting: the first group is listed on top.
+# ----------------------------------------------------------------------------
+[sorting]
+# groups | alphabetical | none
+mode = "groups"
+groups = ["owner", "admin", "mod", "default"]
+
+# ----------------------------------------------------------------------------
+#  Hiding (vanish)
+# ----------------------------------------------------------------------------
+[hide]
+# Players with this permission are not listed for others.
+permission = "soulshale-simpletablist.hidden"
+# true: list no real players at all (only [[entries]]).
+unlist_all = false
+
+# ----------------------------------------------------------------------------
+#  Tabs: header and footer per condition. The best match wins:
+#  highest priority, then the most conditions, then file order.
+#  Conditions (all optional, empty = everyone): worlds, groups, permission,
+#  game_modes.
+# ----------------------------------------------------------------------------
+[[tab]]
+name = "default"
+priority = 0
+header = [
+  '',
+  '{anim:title}',
+  '<gray>Welcome, <white>{display}</white> {anim:live}',
+  '',
+]
+footer = [
+  '',
+  '<gray>Online <white>{online}<dark_gray>/<white>{max}  <dark_gray>|  <gray>Ping <white>{ping}ms',
+  '{anim:tip}',
+  '',
+]
+
+# A tab only for one world:
+# [[tab]]
+# name = "nether"
+# priority = 10
+# worlds = ["world_nether"]
+# header = ['<gradient:#ff4d4d:#ffb347><bold>THE NETHER</bold></gradient>']
+# footer = ['<gray>Stay safe, {player}']
+
+# ----------------------------------------------------------------------------
+#  Custom entries: extra lines in the list (fake players).
+# ----------------------------------------------------------------------------
+# [[entries]]
+# id = "rules"
+# text = "<yellow>Read /rules"
+# order = 1000000
+# latency = 0
+# skin = ""
+# profiles = []

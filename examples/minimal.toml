@@ -1,0 +1,19 @@
+# minimal.toml - the smallest useful tab list.
+# Shows: a static two-line header and one footer line, with the plain name format.
+# No animations, no extra plugins needed (prefix and suffix are simply empty without a
+# permissions plugin).
+# Install: copy to plugins/soulshale-simpletablist/config.toml, then run /stab reload.
+
+[general]
+update_ticks = 20
+
+[names]
+format = "{prefix}{player}{suffix}"
+
+[sorting]
+mode = "alphabetical"
+
+[[tab]]
+name = "default"
+header = ["&b&lMy Server", "&7{online}/{max} online"]
+footer = ["&7Ping: &f{ping}ms"]

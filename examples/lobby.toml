@@ -1,0 +1,65 @@
+# lobby.toml - a lobby with a typewriter welcome and rainbow rank colors.
+# Shows: a typewriter animation in the header, a rainbow animation, custom [[entries]]
+# used as section headers inside the player list (fake lines, placed with "order"),
+# and group-ordered sorting. Entries with a high order appear on top.
+# Install: copy to plugins/soulshale-simpletablist/config.toml, then run /stab reload.
+
+[general]
+update_ticks = 2
+
+[animations.welcome]
+type = "typewriter"
+interval = 2
+hold = 20
+text = "<gradient:#ff6ec4:#7873f5>Welcome to the Soulshale lobby</gradient>"
+
+[animations.rainbow]
+type = "rainbow"
+interval = 2
+text = "PLAY NOW"
+
+[animations.dots]
+type = "frames"
+interval = 10
+frames = ["&7Waiting for games", "&7Waiting for games.", "&7Waiting for games..", "&7Waiting for games..."]
+
+[names]
+format = "{prefix}{player}{suffix}"
+
+[names.groups]
+owner = "<rainbow>{player}</rainbow>"
+admin = "&c{player}"
+vip = "&#ffd24d{player}"
+
+[sorting]
+mode = "groups"
+groups = ["owner", "admin", "mod", "vip", "default"]
+
+[[tab]]
+name = "lobby"
+header = [
+  "",
+  "{anim:welcome}",
+  "{anim:rainbow}",
+  "&7You are on &f%server_online%&7 players strong",
+  "",
+]
+footer = [
+  "",
+  "{anim:dots}",
+  "&7Ping &f{ping}ms  &8|  &7{time:HH:mm}",
+  "",
+]
+
+# Section headers: fake entries that sort above the real players.
+[[entries]]
+id = "head_staff"
+text = "&8&m   &r &c&lSTAFF &8&m   "
+order = 1000000
+latency = 0
+
+[[entries]]
+id = "head_players"
+text = "&8&m   &r &a&lPLAYERS &8&m   "
+order = 500000
+latency = 0
