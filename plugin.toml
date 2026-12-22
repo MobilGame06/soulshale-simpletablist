@@ -1,0 +1,10 @@
+id = "soulshale-simpletablist"
+name = "SoulshaleSimpleTablist"
+version = "0.1.0"
+api = "1.0"
+library = "soulshale_simpletablist"
+threading = "concurrent"
+uses = ["files"]
+description = "A custom, animated tab list for Soulshale: header and footer, gradients and hex colors, per-world and per-group tabs, formatted and sorted names, custom lines. Optional placeholders and perms integration."
+authors = ["MobilGame06"]
+website = "https://github.com/MobilGame06/soulshale-simpletablist"
