@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-22
 
 First release (1.0.0), built against Soulshale `0.1.0-beta.35` for Minecraft `26.4.1`, plugin API
 `1.0`.
