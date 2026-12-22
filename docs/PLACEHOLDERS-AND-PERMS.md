@@ -100,7 +100,14 @@ and use them here. See the documentation of that plugin for the full list.
   values.
 - **`{display}`** is the player's name, the same as `{player}`; there is no separate display
   name.
-- **`{time:...}`** is UTC and knows only `yyyy`, `MM`, `dd`, `HH`, `mm` and `ss`; other
-  characters are literal.
+- **`{time:...}`** is UTC (`{time+2:..}` and `{time-5:..}` shift it by whole hours, 0 to 14) and
+  knows `yyyy`, `MM`, `dd`, `HH`, `hh`, `mm`, `ss` and `a` (AM or PM); other characters are
+  literal. See [TEXT-SYNTAX.md](TEXT-SYNTAX.md#time).
 - **`{tps}` and `{mspt}`** have one decimal and are empty when the server does not report them.
 - Set `general.placeholders = false` to turn the service off. `%ns_param%` then stays literal.
+- **Cost.** The provider is asked inline on the pass thread, for every text that still contains
+  `%` or `{`, for every viewer, at every pass. See [PERFORMANCE.md](PERFORMANCE.md#placeholders).
+- **Entries and probing.** To decide whether a profile-bound custom entry needs a host entry per
+  viewer, the plugin renders its text twice with a probe in place of the provider. A text that
+  still contains `%` or `{` after the built-in tokens (a placeholder, or an unknown `{token}`)
+  counts as viewer-dependent. See [ARCHITECTURE.md](ARCHITECTURE.md#fake-entries).

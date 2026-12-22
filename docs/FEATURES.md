@@ -20,7 +20,7 @@ With no `[[tab]]` in the config at all, a built-in fallback tab is used.
 | `<gradient:#a:#b>`, `<rainbow>` | Gradient and rainbow over the enclosed text. |
 | `<click:...>`, `<hover:...>` | Click and hover events. |
 | other MiniMessage tags | Pass through (`<bold>`, `<gray>`, ...). |
-| `{player}` `{display}` `{world}` `{online}` `{max}` `{ping}` `{group}` `{prefix}` `{suffix}` `{gamemode}` `{mspt}` `{tps}` `{time:HH:mm}` | Built-in tokens. `{display}` is the player's name. `{time:...}` is UTC and knows `yyyy MM dd HH mm ss`. `{tps}` and `{mspt}` have one decimal. |
+| `{player}` `{display}` `{world}` `{online}` `{max}` `{ping}` `{group}` `{prefix}` `{suffix}` `{gamemode}` `{mspt}` `{tps}` `{time:HH:mm}` | Built-in tokens. `{display}` is the player's name. `{time:...}` is UTC (`{time+2:..}` and `{time-5:..}` shift by whole hours, 0 to 14) and knows `yyyy MM dd HH hh mm ss a`. `{tps}` and `{mspt}` have one decimal. |
 | `{anim:name}` | An animation. Nesting depth is at most 4; cycles are cut. The name is case-sensitive; an unknown name stays literal and warns. |
 | `%ns_param%`, `{ns_param}` | A placeholder resolved by an installed provider. |
 
@@ -29,7 +29,8 @@ Evaluation order: built-in tokens, then `{anim:name}`, then the provider (only w
 literal. `{player}` and `{display}` are escaped; `{prefix}`, `{suffix}` and provider values are
 trusted. The result is capped at 4096 bytes. `{mspt}` and `{tps}` are empty when the server does
 not report them. See [PLACEHOLDERS-AND-PERMS.md](PLACEHOLDERS-AND-PERMS.md) for the rules about
-trust and for text that belongs to no player.
+trust and for text that belongs to no player. Every form with before and after examples is in
+[TEXT-SYNTAX.md](TEXT-SYNTAX.md).
 
 ## Animations
 
@@ -89,8 +90,9 @@ is rendered without a player; a line with `profiles` is rendered for each viewer
 ## Per-player toggle, preview, reload
 
 `/stab toggle` removes the header and footer for the player who ran it, and brings them back on
-the next call. Name formats, sorting, custom lines and hiding are not affected, and the setting
-is forgotten when the player leaves. `/stab preview <profile> [seconds]` shows that tab for 1 to
+the next call. Name formats, sorting and hiding are not affected, and neither are custom lines
+without `profiles`. Custom lines with `profiles` are removed for that player while the list is
+switched off. The setting is forgotten when the player leaves. `/stab preview <profile> [seconds]` shows that tab for 1 to
 300 seconds (default 10). `/stab reload` reads `config.toml` again and reports profile, animation
 and entry counts and the warnings. See [COMMANDS.md](COMMANDS.md).
 
@@ -105,6 +107,16 @@ mode change. Group, prefix and permission data is cached for 100 ticks per playe
 at most 2000 packets; the rest follows in the next pass, which continues with the players
 not yet reached. `/stab info` shows the smoothed average pass time and how many
 packets were sent or skipped since the start.
+
+## Further reading
+
+| Page | Topic |
+|---|---|
+| [TEXT-SYNTAX.md](TEXT-SYNTAX.md) | Every text form, token, `{time:..}` letter, animation type and cycle length |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Data flow, caches, threading, fake entry identities, reload semantics |
+| [RECIPES.md](RECIPES.md) | Complete configs for common setups |
+| [PERFORMANCE.md](PERFORMANCE.md) | What costs what and how to tune `update_ticks` |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptom, cause, fix; every reload warning explained |
 
 ## Limits of the platform
 
@@ -132,6 +144,11 @@ packets were sent or skipped since the start.
 - Without a provider, `%ns_param%` stays literal; an empty answer becomes nothing.
 - When the plugin is disabled it takes its changes out of the lists again: custom lines, list
   names, sort orders, unlisted players, header and footer.
+- A name format that renders to just the player's own name does not set a list name: the plugin
+  resets it, which keeps the server's own look (team colors).
+- With `sorting.mode = "groups"` and an empty `groups` list no sort order is sent.
+- Entries with the same `id`: the first one in the file is used, the others are ignored (and
+  reload warns).
 - A BOM at the start of `config.toml` is ignored; an empty file means all defaults.
 
 ## Independence

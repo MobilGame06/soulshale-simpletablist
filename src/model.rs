@@ -671,7 +671,7 @@ fn blank_list(list: &[String]) -> bool {
 }
 
 fn valid_mode(m: &str) -> bool {
-    GAME_MODES.contains(&m.trim().to_lowercase().as_str())
+    GAME_MODES.contains(&m.trim().to_ascii_lowercase().as_str())
 }
 
 /// Soft problems that do not stop the plugin: it works, but the config is probably wrong.
@@ -777,7 +777,7 @@ pub fn validate(cfg: &Config) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for (i, t) in cfg.tab.iter().enumerate() {
         let p = format!("tab[{i}]");
-        let lname = t.name.trim().to_lowercase();
+        let lname = t.name.trim().to_ascii_lowercase();
         if !lname.is_empty() {
             if seen.contains(&lname) {
                 w.push(format!("{p}.name: duplicate profile name \"{}\"", t.name));

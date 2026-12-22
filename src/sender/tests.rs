@@ -1093,10 +1093,11 @@ fn a_pass_that_panics_releases_the_pass_flag() {
         }
     }
     let h = H::new(BASE);
+    // The panic is caught inside the pass.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_pass(&h.core, &Bomb, &h.sink, T0)
     }));
-    assert!(r.is_err());
+    assert!(r.is_ok());
     assert!(!h.core.running.load(Ordering::SeqCst));
     h.src.add(1, "P1");
     h.pass();
@@ -1718,8 +1719,8 @@ fn a_world_limited_profile_does_not_match_before_the_world_is_known() {
 #[test]
 fn a_toggled_off_player_gets_nothing_at_first() {
     let h = H::with_players(BASE, 1);
-    assert!(!h.core.toggle_player(1));
     h.core.joined(1);
+    assert!(!h.core.toggle_player(1));
     assert!(!first(&h, 1));
     assert!(h.calls().is_empty());
 }

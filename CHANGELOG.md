@@ -34,3 +34,31 @@ First release (1.0.0), built against Soulshale `0.1.0-beta.35` for Minecraft `26
 - Command output escapes every name, profile and config message, so none can open a click or
   hover event. Profile names with spaces can be previewed (in quotes). `/stab profile` takes
   several players and selectors. Messages in German use real umlauts.
+- Time tokens with an offset: `{time+2:HH:mm}`, `{time-5:HH:mm}` (whole hours, 0 to 14), and the
+  pattern letters `hh` (12-hour clock) and `a` (AM or PM).
+
+### Changed
+
+- A player who joins gets a header and footer immediately, rendered from what is known at that
+  moment (no groups, prefix or permissions yet). The regular pass 3 ticks later sends only the
+  difference. A slow first join no longer leaves the list empty.
+- Custom entries with `profiles` share one host entry between all viewers when their text is the
+  same for everybody, and use one host entry per viewer only when the text depends on the viewer.
+  This keeps the number of host entries (limit 4096 per plugin) low.
+
+### Fixed
+
+- Fixes after the review of the first version: shared fake entries, the rendering of `gradient`
+  and `scroll` animations, the escaping of command output, and the documentation.
+
+### Documentation
+
+- New pages: `docs/ARCHITECTURE.md`, `docs/TEXT-SYNTAX.md`, `docs/TROUBLESHOOTING.md`,
+  `docs/RECIPES.md`, `docs/PERFORMANCE.md` and the index `docs/README.md`.
+- Corrected: `{time:...}` supports offsets, `hh` and `a`; `/stab toggle` removes the custom
+  entries that have `profiles`; the first header on join.
+
+### Known issues
+
+- At `/stab reload` an unknown key or a clamped number can be listed twice, once by the
+  validation and once by the loader. Both lines mean the same.

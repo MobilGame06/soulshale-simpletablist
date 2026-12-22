@@ -7,10 +7,13 @@
 use std::fmt::Write;
 
 use crate::markup;
-use crate::model::Config;
+use crate::model::{AnimKind, Config};
 
 /// The longest text `render` returns, in bytes.
 pub const MAX_OUTPUT: usize = 4096;
+/// How many `{anim:..}` expansions one render may do in total: nesting four deep with a
+/// hundred references per line is otherwise 100^4 calls, even when every frame is empty.
+const MAX_ANIM_CALLS: usize = 512;
 /// How many `{anim:..}` levels may be nested.
 const MAX_DEPTH: usize = 4;
 
@@ -51,10 +54,12 @@ pub fn render(cfg: &Config, text: &str, facts: &Facts, tick: u64, r: &dyn Resolv
     let mut ctx = Ctx {
         cfg,
         facts,
+        r,
         tick,
         // Untrusted values must not be able to form placeholders for the host resolver.
         neutralize: cfg.general.placeholders,
         active: Vec::new(),
+        budget: MAX_ANIM_CALLS,
     };
     let mut out = String::with_capacity(text.len().min(MAX_OUTPUT) + 16);
     ctx.expand(text, &mut out);
@@ -77,10 +82,10 @@ fn cap_clean(s: &mut String, max: usize) {
     }
     cap(s, max);
     let tail = s.len().saturating_sub(MAX_TAG_TAIL);
+    // The earliest start in the tail whose rest is only the beginning of a code or tag.
     let cut = s
         .char_indices()
-        .rev()
-        .take_while(|(i, _)| *i >= tail)
+        .skip_while(|(i, _)| *i < tail)
         .find(|&(i, c)| match c {
             '<' => !s[i..].contains('>'),
             '&' | '\u{a7}' | '{' => partial_code(&s[i..]),
@@ -141,10 +146,13 @@ fn cap(s: &mut String, max: usize) {
 struct Ctx<'a> {
     cfg: &'a Config,
     facts: &'a Facts,
+    r: &'a dyn Resolver,
     tick: u64,
     neutralize: bool,
     /// Names of the animations being expanded (cycle detection and depth).
     active: Vec<&'a str>,
+    /// `{anim:..}` expansions left for this render (bounds the work a config can cause).
+    budget: usize,
 }
 
 impl<'a> Ctx<'a> {
@@ -219,19 +227,22 @@ impl<'a> Ctx<'a> {
     }
 
     fn untrusted(&self, value: &str, out: &mut String) {
-        let escaped = markup::escape(value);
         if !self.neutralize {
-            out.push_str(&escaped);
+            out.push_str(&markup::escape(value));
             return;
         }
-        for c in escaped.chars() {
-            out.push(match c {
+        // Neutralize first: escaping first would leave a backslash in front of a `{` that
+        // is then replaced (`{#` is escaped as `\{#`), and the backslash would show.
+        let safe: String = value
+            .chars()
+            .map(|c| match c {
                 '%' => '\u{FF05}',
                 '{' => '\u{FF5B}',
                 '}' => '\u{FF5D}',
                 c => c,
-            });
-        }
+            })
+            .collect();
+        out.push_str(&markup::escape(&safe));
     }
 
     fn anim(&mut self, name: &str, out: &mut String) -> bool {
@@ -243,9 +254,32 @@ impl<'a> Ctx<'a> {
         if self.active.len() >= MAX_DEPTH || self.active.contains(&key.as_str()) {
             return true;
         }
-        let frame = crate::anim::render(def, self.tick);
+        if self.budget == 0 {
+            return true;
+        }
+        self.budget -= 1;
         self.active.push(key.as_str());
-        self.expand(&frame, out);
+        if def.kind == AnimKind::Frames {
+            // A frame is a text like any other: the pipeline expands it.
+            let frame = crate::anim::render(def, self.tick);
+            self.expand(&frame, out);
+        } else {
+            // The effect works per visible character, so tokens and host placeholders in
+            // its text are resolved first. The result is not scanned again.
+            let mut text = String::new();
+            self.expand(&def.text, &mut text);
+            cap(&mut text, MAX_OUTPUT);
+            if self.neutralize {
+                let resolved = self.r.resolve(&text);
+                if resolved != text {
+                    // The final host pass must not rescan what a placeholder produced.
+                    text = resolved.replace('%', "\u{FF05}");
+                }
+            }
+            let mut animated = def.clone();
+            animated.text = text;
+            out.push_str(&crate::anim::render(&animated, self.tick));
+        }
         self.active.pop();
         true
     }
@@ -303,7 +337,7 @@ fn format_time(out: &mut String, unix_ms: i64, pattern: &str) {
                 2,
                 Some(format!("{:02}", if h % 12 == 0 { 12 } else { h % 12 })),
             )
-        } else if rest.starts_with('a') {
+        } else if rest.starts_with('a') && lone_a(pattern, rest) {
             (1, Some(if h < 12 { "AM" } else { "PM" }.to_string()))
         } else if rest.starts_with("mm") {
             (2, Some(format!("{mi:02}")))
@@ -318,6 +352,16 @@ fn format_time(out: &mut String, unix_ms: i64, pattern: &str) {
         }
         rest = &rest[consumed..];
     }
+}
+
+/// Whether the `a` at the start of `rest` (the tail of `pattern`) is the AM/PM letter: a run of
+/// exactly one `a` with no other ASCII letter right before or after it. So `{time:HH a}` and
+/// `{time:hh:mm a}` give AM or PM, while the `a` in `{time:HH 'at' mm}` or `{time:aa}` stays.
+fn lone_a(pattern: &str, rest: &str) -> bool {
+    let before = pattern[..pattern.len() - rest.len()].chars().next_back();
+    let after = rest[1..].chars().next();
+    !before.is_some_and(|c| c.is_ascii_alphabetic())
+        && !after.is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.

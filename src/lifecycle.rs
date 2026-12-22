@@ -43,12 +43,18 @@ pub const PERMISSIONS: [(&str, PermissionDefault); 7] = [
 /// The warnings of a parsed config: validation, unknown keys and clamped values.
 pub fn warnings_of(cfg: &Config) -> Vec<String> {
     let mut out = model::validate(cfg);
+    if cfg.tab.is_empty() {
+        out.push("no [[tab]] is defined; the built-in tab is shown".to_string());
+    }
     out.extend(
         cfg.unknown_keys
             .iter()
             .map(|k| format!("unknown key `{k}`")),
     );
     out.extend(cfg.clamped.iter().cloned());
+    // `validate` may already report the same thing: every message once, in order.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|m| seen.insert(m.clone()));
     out
 }
 
@@ -102,7 +108,11 @@ pub fn decode_config(bytes: &[u8]) -> Result<String, String> {
             MAX_CONFIG_BYTES / 1024
         ));
     }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    // Editors that save twice can leave more than one byte order mark.
+    let mut bytes = bytes;
+    while let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]) {
+        bytes = rest;
+    }
     String::from_utf8(bytes.to_vec()).map_err(|_| "config.toml is not valid UTF-8".to_string())
 }
 
@@ -141,7 +151,7 @@ pub fn read_config_text() -> Option<String> {
 
 /// Applies config text: returns what changed and whether the task period changed.
 pub fn apply_text(core: &Core, text: &str) -> Result<(ReloadReport, bool), Vec<String>> {
-    let (cfg, warnings) = evaluate(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let (cfg, warnings) = evaluate(text.trim_start_matches('\u{feff}'))?;
     let report = ReloadReport {
         profiles: cfg.tab.len(),
         animations: cfg.animations.len(),

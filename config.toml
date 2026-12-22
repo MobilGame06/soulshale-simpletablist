@@ -8,7 +8,7 @@
 #    {player} {display} {world} {online} {max} {ping} {group} {prefix}
 #    {suffix} {gamemode} {mspt} {tps} {time:HH:mm}
 #  {time:...} is UTC; {time+2:HH:mm} / {time-5:HH:mm} shift it by whole hours.
-#  Patterns: yyyy MM dd HH hh mm ss a (AM/PM); other characters stay as they are.
+#  Patterns: yyyy MM dd HH hh mm ss a (AM/PM, a lone `a` only); other characters stay as they are.
 #    {anim:name}   an animation from [animations.name]
 #  With the placeholder service enabled, %ns_params% placeholders work too.
 #  Changes are picked up with /tablist reload.

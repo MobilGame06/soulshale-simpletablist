@@ -7,6 +7,7 @@
 //! list name, the sort order, the set of unlisted players and every custom entry. A pass over
 //! unchanged state sends nothing.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -86,6 +87,104 @@ pub struct PassReport {
     pub micros: u64,
 }
 
+/// After this many failures in a row (not counting "not found") of one kind of write, the pass
+/// stops trying that kind: a host that is down costs a handful of calls, not one per player.
+const TRIP_AFTER: u32 = 8;
+
+#[derive(Default)]
+struct KindState {
+    fails: u32,
+    last: Option<SinkError>,
+}
+
+/// The sink a pass writes through. It turns a panic of the real sink into an error, counts the
+/// failures of every kind of write, and gives the last error back without calling the host once a
+/// kind failed [`TRIP_AFTER`] times in a row. A new guard is made for every pass, so the host is
+/// tried again in the next one.
+struct Guard<'a> {
+    inner: &'a dyn Sink,
+    trip: bool,
+    state: RefCell<HashMap<&'static str, KindState>>,
+    refused: Cell<usize>,
+}
+
+impl<'a> Guard<'a> {
+    fn new(inner: &'a dyn Sink, trip: bool) -> Self {
+        Self {
+            inner,
+            trip,
+            state: RefCell::new(HashMap::new()),
+            refused: Cell::new(0),
+        }
+    }
+
+    /// Calls skipped because their kind is tripped.
+    fn refused(&self) -> usize {
+        self.refused.get()
+    }
+
+    fn run(&self, group: &'static str, f: impl FnOnce() -> SinkResult) -> SinkResult {
+        if self.trip
+            && let Some(k) = self.state.borrow().get(group)
+            && k.fails >= TRIP_AFTER
+            && let Some(e) = &k.last
+        {
+            self.refused.set(self.refused.get() + 1);
+            return Err(e.clone());
+        }
+        let result = catch_unwind(AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err(SinkError::Other("the write panicked".to_string())));
+        let mut state = self.state.borrow_mut();
+        let k = state.entry(group).or_default();
+        match &result {
+            Ok(()) => k.fails = 0,
+            Err(SinkError::NotFound) => {}
+            Err(e) => {
+                k.fails = k.fails.saturating_add(1);
+                k.last = Some(e.clone());
+            }
+        }
+        result
+    }
+}
+
+impl Sink for Guard<'_> {
+    fn tab_list(&self, player: u128, header: &Text, footer: &Text) -> SinkResult {
+        self.run("tab_list", || self.inner.tab_list(player, header, footer))
+    }
+    fn set_list_name(&self, player: u128, name: &Text) -> SinkResult {
+        self.run("set_list_name", || self.inner.set_list_name(player, name))
+    }
+    fn set_list_order(&self, player: u128, order: i32) -> SinkResult {
+        self.run("set_list_order", || {
+            self.inner.set_list_order(player, order)
+        })
+    }
+    fn list_player(&self, viewer: u128, target: u128, listed: bool) -> SinkResult {
+        self.run("list_player", || {
+            self.inner.list_player(viewer, target, listed)
+        })
+    }
+    fn entry_everyone(&self, entry: &EntrySpec) -> SinkResult {
+        self.run("entry", || self.inner.entry_everyone(entry))
+    }
+    fn entry_viewer(&self, viewer: u128, entry: &EntrySpec) -> SinkResult {
+        self.run("entry", || self.inner.entry_viewer(viewer, entry))
+    }
+    fn remove_everyone(&self, uuid: u128) -> SinkResult {
+        self.run("entry", || self.inner.remove_everyone(uuid))
+    }
+    fn remove_viewer(&self, viewer: u128, uuid: u128) -> SinkResult {
+        self.run("entry", || self.inner.remove_viewer(viewer, uuid))
+    }
+    fn request_skin(&self, name: &str) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.inner.request_skin(name)));
+    }
+    fn warn(&self, message: &str) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.inner.warn(message)));
+    }
+}
+
 enum Outcome {
     Done,
     Gone,
@@ -96,10 +195,12 @@ struct Run<'a> {
     core: &'a Core,
     cfg: &'a Config,
     src: &'a dyn Source,
-    sink: &'a dyn Sink,
+    sink: &'a Guard<'a>,
     now: i64,
     tick: u64,
     sent: usize,
+    /// Writes that failed (not counting players that are gone): they cost as much as sends.
+    failed: usize,
     skipped: usize,
     max: usize,
     truncated: bool,
@@ -193,6 +294,7 @@ impl Run<'_> {
             }
             Err(SinkError::NotFound) => Outcome::Gone,
             Err(SinkError::Unsupported) => {
+                self.failed += 1;
                 self.core.set_unsupported(kind);
                 if self.core.errors.should_log(kind, self.now) {
                     self.sink
@@ -201,6 +303,7 @@ impl Run<'_> {
                 Outcome::Failed
             }
             Err(SinkError::Limit) => {
+                self.failed += 1;
                 self.entries_blocked = true;
                 if self.core.errors.should_log("limit", self.now) {
                     self.sink.warn(
@@ -211,6 +314,7 @@ impl Run<'_> {
                 Outcome::Failed
             }
             Err(SinkError::Other(message)) => {
+                self.failed += 1;
                 if self.core.errors.should_log(kind, self.now) {
                     self.sink.warn(&format!("{kind} failed: {message}"));
                 }
@@ -219,8 +323,14 @@ impl Run<'_> {
         }
     }
 
+    /// What counts against the cap of a pass: sends and failed writes (but not the calls a
+    /// tripped kind refused without asking the host).
+    fn work(&self) -> usize {
+        (self.sent + self.failed).saturating_sub(self.sink.refused())
+    }
+
     fn over_budget(&mut self) -> bool {
-        if self.sent >= self.max {
+        if self.work() >= self.max {
             self.truncated = true;
             true
         } else {
@@ -274,7 +384,9 @@ impl Run<'_> {
     /// The entries that every player sees (no profile conditions).
     fn sync_global(&mut self, srv: &ServerNumbers) {
         let cfg = self.cfg;
-        let mut map = std::mem::take(&mut *lock(&self.core.global_entries));
+        // A copy: a panic in the middle keeps what was known before (stale entries are
+        // removed in the next pass).
+        let mut map = lock(&self.core.global_entries).clone();
         let facts = neutral_facts(srv, self.now);
         let mut seen: HashSet<&str> = HashSet::new();
         if !self.core.is_unsupported("entry") {
@@ -355,7 +467,9 @@ impl Run<'_> {
             ),
             _ => (String::new(), String::new()),
         };
-        if cache.header.as_deref() == Some(header.as_str())
+        if self.core.is_unsupported("tab_list") {
+            // An old host without header and footer: not asked again.
+        } else if cache.header.as_deref() == Some(header.as_str())
             && cache.footer.as_deref() == Some(footer.as_str())
         {
             self.skipped += 1;
@@ -423,7 +537,7 @@ impl Run<'_> {
         }
         let profile_for_entries = if disabled { None } else { profile };
         if !self.core.is_unsupported("entry") {
-            self.sync_viewer_entries(cache, p, profile_for_entries, disabled);
+            return self.sync_viewer_entries(cache, p, profile_for_entries, disabled);
         }
         true
     }
@@ -509,7 +623,7 @@ impl Run<'_> {
         p: &Prepared,
         profile: Option<&Profile>,
         disabled: bool,
-    ) {
+    ) -> bool {
         let sink = self.sink;
         let cfg = self.cfg;
         let mut wanted: HashSet<&str> = HashSet::new();
@@ -553,13 +667,18 @@ impl Run<'_> {
                 continue;
             }
             let spec = self.spec(&e.id, uuid, &view);
-            if let Outcome::Done = self.call("entry", sink.entry_viewer(p.uuid, &spec)) {
-                if own {
-                    cache.exclusive.insert(e.id.clone(), uuid);
-                } else {
-                    lock(&self.core.shared_entries).insert(e.id.clone(), view.clone());
+            match self.call("entry", sink.entry_viewer(p.uuid, &spec)) {
+                Outcome::Done => {
+                    if own {
+                        cache.exclusive.insert(e.id.clone(), uuid);
+                    } else {
+                        lock(&self.core.shared_entries).insert(e.id.clone(), view.clone());
+                    }
+                    cache.entries.insert(e.id.clone(), view);
                 }
-                cache.entries.insert(e.id.clone(), view);
+                // The viewer is gone: nothing else can be written for it.
+                Outcome::Gone => return false,
+                Outcome::Failed => {}
             }
         }
         let stale: Vec<String> = cache
@@ -574,6 +693,7 @@ impl Run<'_> {
             }
             self.drop_entry(cache, p.uuid, &id);
         }
+        true
     }
 }
 
@@ -587,8 +707,27 @@ fn slow_ttl(slow: &Slow) -> u64 {
     }
 }
 
+/// What a pass took from the shared marks; given back when the pass dies on a panic.
+#[derive(Default)]
+struct Taken {
+    all: bool,
+    dirty: HashSet<u128>,
+    resend: HashSet<u128>,
+}
+
+/// Logs a panic of the pass (at most once a minute) without panicking again.
+fn log_panic(core: &Core, sink: &dyn Sink, now_ms: i64, what: &str) {
+    if core.errors.should_log("panic", now_ms) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            sink.warn(&format!("{what} panicked; it is skipped"));
+        }));
+    }
+}
+
 /// One render pass. Cheap when nobody is online. Passes never overlap: one that starts while
-/// another runs does nothing (the next one picks everything up).
+/// another runs does nothing (the next one picks everything up). A panic anywhere (the source,
+/// the sink, a template) is caught: the pass ends, its marks are given back and the next pass
+/// starts clean.
 pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> PassReport {
     let started = Instant::now();
     if core.stopped.load(Ordering::Acquire) || core.running.swap(true, Ordering::AcqRel) {
@@ -598,25 +737,78 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         };
     }
     let _guard = PassGuard(core);
+    let mut taken = Taken::default();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        pass_inner(core, src, sink, now_ms, &mut taken)
+    }));
+    let report = match outcome {
+        Ok(report) => report,
+        Err(_) => {
+            if taken.all {
+                core.mark_dirty_all();
+            }
+            for d in &taken.dirty {
+                core.mark_dirty(*d);
+            }
+            core.restore_resend(std::mem::take(&mut taken.resend));
+            log_panic(core, sink, now_ms, "a tab list pass");
+            PassReport {
+                micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                ..PassReport::default()
+            }
+        }
+    };
+    if core.stopped.load(Ordering::Acquire) {
+        // `disable` ran while the pass did: what the pass put back or sent after the cleanup
+        // is taken out again (the cleanup is safe to run twice).
+        shutdown(core, sink);
+    }
+    report
+}
+
+fn pass_inner(
+    core: &Core,
+    src: &dyn Source,
+    raw_sink: &dyn Sink,
+    now_ms: i64,
+    taken: &mut Taken,
+) -> PassReport {
+    let started = Instant::now();
+    let guard = Guard::new(raw_sink, true);
     // Join and leave events from here on are noticed (see `Core::has_left`). The dirty marks
     // and the config are taken in this order: a config swap marks everything dirty after it
     // stored the config, so a pass never mixes the old config with a consumed mark.
     core.begin_pass();
     let (all, dirty) = core.take_dirty();
     let resend = core.take_resend();
+    taken.all = all;
+    taken.dirty = dirty.clone();
+    taken.resend = resend.clone();
     let cfg = core.config();
     core.sweep_previews(now_ms);
+    // The host entry is gone for everybody. A failed removal is tried again in the next pass
+    // (the guard stops after a few failures); "not found" and "unsupported" end it.
+    let mut again = Vec::new();
+    // An entry that left the file and came back before this pass is not an orphan any more.
+    let wanted: HashSet<u128> = cfg.entries.iter().map(|e| shared_uuid(&e.id)).collect();
     for uuid in core.take_orphans() {
-        // The host entry is gone for everybody; an error does not matter.
-        let _ = sink.remove_everyone(uuid);
+        if wanted.contains(&uuid) {
+            continue;
+        }
+        match guard.remove_everyone(uuid) {
+            Ok(()) | Err(SinkError::NotFound | SinkError::Unsupported) => {}
+            Err(_) => again.push(uuid),
+        }
     }
+    core.add_orphans(again);
     let mut online = src.online();
     online.sort_unstable();
     online.dedup();
     core.online.store(online.len(), Ordering::Relaxed);
     if online.is_empty() {
         core.cursor.store(0, Ordering::Relaxed);
-        lock(&core.sent).clear();
+        let dropped = std::mem::take(&mut *lock(&core.sent));
+        core.add_orphans(dropped.values().flat_map(|c| c.exclusive.values().copied()));
         lock(&core.slow).clear();
         return PassReport {
             complete: true,
@@ -638,8 +830,17 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         }
     };
 
-    // Forget what the server no longer has.
-    lock(&core.sent).retain(|k, _| online_set.contains(k));
+    // Forget what the server no longer has (and free the host entries it had of its own).
+    let vanished: Vec<PlayerCache> = {
+        let mut sent = lock(&core.sent);
+        let gone: Vec<u128> = sent
+            .keys()
+            .filter(|k| !online_set.contains(k))
+            .copied()
+            .collect();
+        gone.iter().filter_map(|k| sent.remove(k)).collect()
+    };
+    core.add_orphans(vanished.iter().flat_map(|c| c.exclusive.values().copied()));
     {
         let mut slow = lock(&core.slow);
         slow.retain(|k, _| online_set.contains(k));
@@ -652,23 +853,35 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         }
     }
 
-    // Phase 1: the facts of everybody.
+    // Phase 1: the facts of everybody. A player whose facts cannot be read (a panic) is left
+    // out and tried again in the next pass.
     let needed = select::needed_permissions(&cfg);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(online.len());
     for uuid in &online {
-        let Some(fast) = src.fast(*uuid) else {
-            continue;
-        };
-        let cached = lock(&core.slow)
-            .get(uuid)
-            .filter(|(s, at)| srv.tick.saturating_sub(*at) < slow_ttl(s))
-            .map(|(s, _)| s.clone());
-        let slow = match cached {
-            Some(s) => s,
-            None => {
-                let s = src.slow(*uuid, &needed);
-                lock(&core.slow).insert(*uuid, (s.clone(), srv.tick));
-                s
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            let fast = src.fast(*uuid)?;
+            let cached = lock(&core.slow)
+                .get(uuid)
+                // A tick that went back (a restarted counter) counts as old.
+                .filter(|(s, at)| srv.tick.checked_sub(*at).is_some_and(|d| d < slow_ttl(s)))
+                .map(|(s, _)| s.clone());
+            let slow = match cached {
+                Some(s) => s,
+                None => {
+                    let s = src.slow(*uuid, &needed);
+                    lock(&core.slow).insert(*uuid, (s.clone(), srv.tick));
+                    s
+                }
+            };
+            Some((fast, slow))
+        }));
+        let (fast, slow) = match read {
+            Ok(Some(both)) => both,
+            Ok(None) => continue,
+            Err(_) => {
+                core.mark_dirty(*uuid);
+                log_panic(core, raw_sink, now_ms, "reading a player");
+                continue;
             }
         };
         let (pf, tf) = assemble(&fast, &slow, &srv, now_ms);
@@ -691,10 +904,11 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         core,
         cfg: &cfg,
         src,
-        sink,
+        sink: &guard,
         now: now_ms,
         tick: srv.tick,
         sent: 0,
+        failed: 0,
         skipped: 0,
         max: core.max_sends.load(Ordering::Relaxed).max(1),
         truncated: false,
@@ -720,7 +934,7 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
     let mut unserved: Vec<u128> = Vec::new();
     for k in 0..n {
         let idx = (start + k) % n;
-        if k > 0 && run.sent >= run.max {
+        if k > 0 && (run.work() >= run.max || core.stopped.load(Ordering::Acquire)) {
             visited_all = false;
             next_cursor = idx;
             unserved.extend(
@@ -732,10 +946,23 @@ pub fn run_pass(core: &Core, src: &dyn Source, sink: &dyn Sink, now_ms: i64) -> 
         }
         let p = &prepared[idx];
         let mut cache = lock(&core.sent).remove(&p.uuid).unwrap_or_default();
-        let alive = run.serve(&mut cache, p, resend.contains(&p.uuid));
+        let served = catch_unwind(AssertUnwindSafe(|| {
+            run.serve(&mut cache, p, resend.contains(&p.uuid))
+        }));
+        let alive = match served {
+            Ok(alive) => alive,
+            Err(_) => {
+                // What was written is in the cache; the rest follows in the next pass.
+                core.mark_dirty(p.uuid);
+                log_panic(core, raw_sink, now_ms, "serving a player");
+                true
+            }
+        };
         if alive && !core.has_left(p.uuid) {
             lock(&core.sent).insert(p.uuid, cache);
-        } else if !alive {
+        } else {
+            // Gone, or left (and maybe joined again) during the pass: the cache is dropped, so
+            // the host entries it knew of are freed.
             core.add_orphans(cache.exclusive.values().copied());
         }
     }
@@ -791,13 +1018,34 @@ pub fn first_render(
     name: &str,
     now_ms: i64,
 ) -> bool {
-    if core.stopped.load(Ordering::Acquire) || core.is_disabled(player) {
+    if core.stopped.load(Ordering::Acquire)
+        || core.is_disabled(player)
+        || core.is_unsupported("tab_list")
+    {
         return false;
     }
     if core.running.swap(true, Ordering::AcqRel) {
         return false;
     }
     let _guard = PassGuard(core);
+    let sink = &Guard::new(sink, false);
+    catch_unwind(AssertUnwindSafe(|| {
+        first_render_inner(core, src, sink, player, name, now_ms)
+    }))
+    .unwrap_or_else(|_| {
+        log_panic(core, sink, now_ms, "the first render");
+        false
+    })
+}
+
+fn first_render_inner(
+    core: &Core,
+    src: &dyn Source,
+    sink: &dyn Sink,
+    player: u128,
+    name: &str,
+    now_ms: i64,
+) -> bool {
     let cfg = core.config();
     let fast = src.fast(player).unwrap_or_else(|| Fast {
         name: name.to_string(),
@@ -853,6 +1101,8 @@ pub fn first_render(
 /// Undoes everything the plugin put into the lists: custom entries, names, orders, unlisted
 /// players, header and footer. Errors are ignored (players may be gone).
 pub fn shutdown(core: &Core, sink: &dyn Sink) {
+    // A write that panics must not stop the rest of the cleanup.
+    let sink = &Guard::new(sink, false);
     let globals: Vec<String> = std::mem::take(&mut *lock(&core.global_entries))
         .into_keys()
         .collect();
@@ -1007,5 +1257,7 @@ impl Sink for SdkSink {
     }
 }
 
+#[cfg(test)]
+mod chaos;
 #[cfg(test)]
 mod tests;

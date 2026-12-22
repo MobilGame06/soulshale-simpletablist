@@ -25,6 +25,9 @@ pub mod sender;
 pub mod state;
 pub mod template;
 
+#[cfg(test)]
+mod edge_tests;
+
 use soulshale_plugin::prelude::*;
 use soulshale_plugin::{Concurrent, ConcurrentPlugin};
 

@@ -17,7 +17,9 @@ Every text value (header and footer lines, names, animation frames, entries) acc
   {gamemode} {mspt} {tps} {time:<pattern>}` (for example `{time:HH:mm}`)
 * `{time:...}` is UTC. `{time+2:HH:mm}` or `{time-5:HH:mm}` shift it by whole hours (0 to 14).
   Pattern letters: `yyyy` year, `MM` month, `dd` day, `HH` hour (24h), `hh` hour (12h), `mm` minute,
-  `ss` second, `a` AM or PM. Everything else is copied as it is.
+  `ss` second, `a` AM or PM. `a` counts only as a single letter with no other ASCII letter
+  right next to it (`hh:mm a` gives `03:00 PM`; the `a` in `at` or `aa` stays as written).
+  Everything else is copied as it is.
 * animations: `{anim:name}` (see below; nesting is limited to depth 4)
 * with `general.placeholders = true`: placeholders of other plugins, for example `%vault_eco_balance%`
 
@@ -56,7 +58,15 @@ update_ticks = 2
 ## `[animations.<name>]`
 
 Define as many as you need (up to 64) and use them anywhere as `{anim:name}`. The name is
-case-sensitive. Referencing an unknown animation produces a warning and renders nothing.
+case-sensitive. Referencing an unknown animation produces a warning, and the reference stays in the text
+as you wrote it (`{anim:oops}`), so the mistake is visible.
+
+Tokens (`{player}`, `{online}`, `{time:..}`, nested `{anim:..}`) and, with
+`general.placeholders = true`, placeholders of other plugins inside the `text` of an animation are
+resolved first and the effect (typewriter, scroll, gradient, rainbow, pulse, blink) then works on
+the result, so `&7Welcome, &f{player}&7!` types out the real name. A value is never scanned
+again after it was inserted. Because of that, a `%placeholder%` that is resolved inside an
+animation text shows any `%` it produced as a full-width `\uFF05`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

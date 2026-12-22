@@ -41,9 +41,37 @@ shares the `reload` node.
 ### Toggle
 
 `/stab toggle` removes the header and footer for the sender (the profile still counts as
-selected, `/stab profile` still shows it). It does not undo the plugin's other work: the name
-format, the sort order, custom lines and hiding stay in effect. The setting is not saved: it is
+selected, `/stab profile` still shows it) and removes the custom lines that have `profiles` for
+that player. It does not undo the plugin's other work: the name format, the sort order, hiding and
+custom lines without `profiles` stay in effect. The setting is not saved: it is
 gone when the player leaves the server. It survives `/stab reload`.
+
+### `/stab info` fields
+
+| Field | Meaning |
+|---|---|
+| Version | The plugin version |
+| Profiles, Animations, Entries | Counts from the loaded config |
+| Update interval | `general.update_ticks` in ticks and seconds |
+| Online | Players seen at the last pass |
+| Switched off | Players who ran `/stab toggle` |
+| Placeholders | `on` or `off`: the `general.placeholders` setting |
+| Groups provider | Names of the plugins that provide groups, or `none` |
+| Placeholder provider | `yes` once a placeholder text was changed by a provider (see [PLACEHOLDERS-AND-PERMS.md](PLACEHOLDERS-AND-PERMS.md)) |
+| Render pass (avg.) | A moving average of the pass time in microseconds |
+| Packets | Sent and skipped since the plugin started. See [PERFORMANCE.md](PERFORMANCE.md#reading-stab-info) |
+
+### `/stab profile` output
+
+One line per player: `<name> sees the profile <profile>.`, or `<name> sees no tab list profile.`
+when no `[[tab]]` matched at the last pass. The profile is the one of the last pass: a player who
+joined a moment ago may show nothing yet. A running preview counts as the profile.
+
+### `/stab refresh`
+
+Drops the cached group, prefix and permission data of everybody, so the next pass reads them
+again. The message says every tab list is redrawn at the next pass; the packets still go out only
+for texts that changed.
 
 ### Output
 

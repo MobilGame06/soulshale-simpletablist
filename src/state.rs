@@ -41,6 +41,9 @@ pub const SLOW_TTL_TICKS: u64 = 100;
 pub const SHORT_SLOW_TTL_TICKS: u64 = 20;
 /// The most host entries queued for removal.
 const MAX_ORPHANS: usize = 8192;
+/// The most single-player marks (dirty, resend, left) kept between two passes; past it the marks
+/// of everybody are used instead.
+const MAX_MARKS: usize = 65_536;
 /// The default cap on SDK sends per pass; the rest follows in the next pass.
 pub const DEFAULT_MAX_SENDS: usize = 2000;
 
@@ -184,7 +187,7 @@ impl Counters {
         let new = if self.passes.fetch_add(1, Ordering::Relaxed) == 0 {
             micros
         } else {
-            (old * 7 + micros) / 8
+            (old.saturating_mul(7).saturating_add(micros)) / 8
         };
         self.pass_micros.store(new, Ordering::Relaxed);
     }
@@ -314,7 +317,16 @@ impl Core {
 
     /// Re-reads the facts of a player at the next pass.
     pub fn mark_dirty(&self, player: u128) {
-        lock(&self.dirty).insert(player);
+        // A stopped plugin renders nothing (and `enable` marks everybody again).
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut dirty = lock(&self.dirty);
+        if dirty.len() >= MAX_MARKS {
+            dirty.clear();
+            self.dirty_all.store(true, Ordering::Relaxed);
+        }
+        dirty.insert(player);
     }
 
     /// Re-reads the facts of everybody at the next pass.
@@ -332,7 +344,16 @@ impl Core {
 
     /// Sends header and footer to a player again at the next pass (world change, respawn).
     pub fn mark_resend(&self, player: u128) {
-        lock(&self.resend).insert(player);
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut resend = lock(&self.resend);
+            if resend.len() >= MAX_MARKS {
+                resend.clear();
+            }
+            resend.insert(player);
+        }
         self.mark_dirty(player);
     }
 
@@ -343,7 +364,10 @@ impl Core {
     /// A player joined: it starts with nothing sent. A pass that is running must not put back
     /// what it holds of an earlier session of the same player.
     pub fn joined(&self, player: u128) {
-        lock(&self.left).insert(player);
+        self.note_churn(player);
+        // A toggle or preview that raced the leave must not follow into the new session.
+        lock(&self.disabled).remove(&player);
+        lock(&self.previews).remove(&player);
         lock(&self.sent).remove(&player);
         lock(&self.slow).remove(&player);
         self.mark_dirty(player);
@@ -360,7 +384,19 @@ impl Core {
         lock(&self.disabled).remove(&player);
         lock(&self.dirty).remove(&player);
         lock(&self.resend).remove(&player);
-        lock(&self.left).insert(player);
+        self.note_churn(player);
+    }
+
+    /// Remembers that the player joined or left (for a pass that runs right now). Nothing is
+    /// kept while no pass runs.
+    fn note_churn(&self, player: u128) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut left = lock(&self.left);
+        if left.len() < MAX_MARKS {
+            left.insert(player);
+        }
     }
 
     /// Queues host entries to be removed for everybody at the next pass.
@@ -469,7 +505,15 @@ impl Core {
     pub fn active_preview(&self, player: u128, now_ms: i64) -> Option<String> {
         let mut previews = lock(&self.previews);
         match previews.get(&player) {
-            Some(p) if now_ms < p.until_ms => Some(p.profile.clone()),
+            // A preview that would last longer than the longest possible one belongs to a clock
+            // that jumped back: it is over.
+            Some(p)
+                if now_ms < p.until_ms
+                    && p.until_ms.saturating_sub(now_ms)
+                        <= i64::from(MAX_PREVIEW_SECONDS) * 1000 =>
+            {
+                Some(p.profile.clone())
+            }
             Some(_) => {
                 previews.remove(&player);
                 None
@@ -692,8 +736,9 @@ mod tests {
         let core = Core::new(cfg_with_tabs(&["A"]));
         assert!(core.set_preview(1, "a", 0, 0).is_ok());
         assert!(core.active_preview(1, 500).is_some());
-        assert!(core.set_preview(2, "a", u32::MAX, i64::MAX).is_ok());
+        assert!(core.set_preview(2, "a", u32::MAX, 0).is_ok());
         assert!(core.active_preview(2, 0).is_some());
+        assert!(core.set_preview(3, "a", u32::MAX, i64::MAX).is_ok());
     }
 
     #[test]

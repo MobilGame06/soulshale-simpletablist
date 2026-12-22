@@ -8,8 +8,8 @@ placeholders.
 It needs no other plugin. `soulshale-perms` (prefixes, suffixes, groups) and
 `soulshale-placeholders` (any placeholder provider) are optional.
 
-**Version 1.0.0**, built against Soulshale `0.1.0-beta.35` for Minecraft `26.4.1`. The plugin
-needs plugin API `1.0`.
+**Version 1.0.0** (see the [changelog](CHANGELOG.md)), built against Soulshale `0.1.0-beta.35`
+for Minecraft `26.4.1`. The plugin needs plugin API `1.0`.
 
 This is an independent project. It is not affiliated with or endorsed by the authors of the Spigot
 plugin Simple Tablist. The feature set was used as a guide for what a tab list plugin should do.
@@ -23,6 +23,12 @@ plugin Simple Tablist. The feature set was used as a guide for what a tab list p
 | [docs/COMMANDS.md](docs/COMMANDS.md) | `/stab` subcommands and permission nodes |
 | [docs/PLACEHOLDERS-AND-PERMS.md](docs/PLACEHOLDERS-AND-PERMS.md) | How the plugin works with `soulshale-perms` and `soulshale-placeholders` |
 | [docs/EXAMPLES.md](docs/EXAMPLES.md) | The six presets in `examples/` |
+| [docs/TEXT-SYNTAX.md](docs/TEXT-SYNTAX.md) | Every text form with before and after, every token, the `{time:..}` letters, every animation type with cycle lengths, escaping |
+| [docs/RECIPES.md](docs/RECIPES.md) | Fourteen complete configs: ranks, worlds, staff, vanish, tips, marquee, section headers, networks |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptom, cause, fix, and every reload warning explained |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What costs what, `update_ticks`, how to read `/stab info` |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, caches, threading, fake entry identities, reload semantics |
+| [docs/README.md](docs/README.md) | The index of all documentation |
 | [CHANGELOG.md](CHANGELOG.md) | What changed |
 
 ## Features
@@ -50,7 +56,7 @@ plugin Simple Tablist. The feature set was used as a guide for what a tab list p
 ## Text syntax
 
 Every text value (header and footer lines, names, animation frames, custom lines) accepts the
-same syntax. Parts are applied in this order: built-in tokens, `{anim:name}`, placeholders from
+same syntax (the full reference is [docs/TEXT-SYNTAX.md](docs/TEXT-SYNTAX.md)). Parts are applied in this order: built-in tokens, `{anim:name}`, placeholders from
 other plugins, then the color markup.
 
 | Syntax | Meaning |
@@ -72,7 +78,7 @@ other plugins, then the color markup.
 | `{prefix}`, `{suffix}` | Prefix and suffix from the groups service. |
 | `{gamemode}` | The player's game mode. |
 | `{mspt}`, `{tps}` | Server tick time and tick rate, one decimal. Empty when not reported. |
-| `{time:HH:mm}` | The current time in UTC. The pattern knows `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`. |
+| `{time:HH:mm}` | The current time in UTC. The pattern knows `yyyy`, `MM`, `dd`, `HH`, `hh`, `mm`, `ss`, `a` (AM or PM). `{time+2:HH:mm}` and `{time-5:HH:mm}` shift it by whole hours (0 to 14). |
 | `{anim:name}` | The animation `[animations.name]`. Nesting is limited to depth 4. |
 | `%ns_param%`, `{ns_param}` | A placeholder resolved by an installed provider, for example `%player_ping%`. Only when `general.placeholders = true`. |
 
@@ -177,7 +183,8 @@ The server's plugin API sets these limits. They are not choices of this plugin.
   replaces the placeholder with nothing.
 - Entry ids longer than 16 characters warn; ids that differ only in case clash.
 - A player who ran `/stab toggle` gets no header and footer from this plugin until they toggle
-  again or leave. Name formats, sorting, custom lines and hiding stay in effect.
+  again or leave. Name formats, sorting, hiding and custom lines without `profiles` stay in
+  effect; custom lines with `profiles` are removed for that player.
 
 ## Build
 

@@ -21,6 +21,20 @@ type Rgb = (u8, u8, u8);
 enum Tok {
     Tag(String),
     Ch(char),
+    /// A backslash-escaped character (`\<`, `\\`, `\&`, `\{`): one visible character that
+    /// must keep its backslash, or the escape would be lost when the text is cut or colored.
+    Esc(char),
+}
+
+impl Tok {
+    /// The markup of a visible token.
+    fn visible(&self) -> Option<String> {
+        match self {
+            Tok::Tag(_) => None,
+            Tok::Ch(c) => Some(c.to_string()),
+            Tok::Esc(c) => Some(format!("\\{c}")),
+        }
+    }
 }
 
 fn is_legacy_code(c: char) -> bool {
@@ -34,6 +48,11 @@ fn tokenize(text: &str) -> Vec<Tok> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if c == '\\' && matches!(chars.get(i + 1), Some('<' | '\\' | '&' | '{')) {
+            out.push(Tok::Esc(chars[i + 1]));
+            i += 2;
+            continue;
+        }
         if c == '<' {
             let mut j = i + 1;
             let ok_start = chars
@@ -90,7 +109,7 @@ fn tokenize(text: &str) -> Vec<Tok> {
 }
 
 fn visible_count(toks: &[Tok]) -> usize {
-    toks.iter().filter(|t| matches!(t, Tok::Ch(_))).count()
+    toks.iter().filter(|t| t.visible().is_some()).count()
 }
 
 fn named_color(name: &str) -> Option<Rgb> {
@@ -196,13 +215,20 @@ fn typewriter_period(len: u64, def: &AnimationDef) -> u64 {
     forward.saturating_add(back).max(1)
 }
 
+/// Widest scroll window rendered, whatever the definition says (`parse` allows 256).
+const MAX_WINDOW: usize = 4096;
+
+fn window(def: &AnimationDef) -> usize {
+    def.width.min(MAX_WINDOW)
+}
+
 /// Offsets of a bouncing (non-wrapping) scroll: `0..=max`.
 fn scroll_max(len: u64, width: u64) -> u64 {
     len.saturating_sub(width)
 }
 
 fn scroll_period(len: u64, def: &AnimationDef) -> u64 {
-    let width = def.width as u64;
+    let width = window(def) as u64;
     if len == 0 || width == 0 {
         return 1;
     }
@@ -291,11 +317,11 @@ fn render_typewriter(def: &AnimationDef, step: u64) -> String {
     for t in &toks {
         match t {
             Tok::Tag(s) => out.push_str(s),
-            Tok::Ch(c) => {
+            vis => {
                 if count >= shown {
                     break;
                 }
-                out.push(*c);
+                out.extend(vis.visible());
                 count += 1;
             }
         }
@@ -346,17 +372,20 @@ const MAX_OPEN: usize = 32;
 fn render_scroll(def: &AnimationDef, step: u64) -> String {
     let toks = tokenize(&def.text);
     let len = visible_count(&toks);
-    let width = def.width;
+    let width = window(def);
     if len == 0 || width == 0 {
         return String::new();
     }
     // Each visible char with the tags that precede it.
-    let mut units: Vec<(Vec<String>, char)> = Vec::with_capacity(len);
+    let mut units: Vec<(Vec<String>, String)> = Vec::with_capacity(len);
     let mut pending: Vec<String> = Vec::new();
     for t in toks {
         match t {
             Tok::Tag(s) => pending.push(s),
-            Tok::Ch(c) => units.push((std::mem::take(&mut pending), c)),
+            vis => units.push((
+                std::mem::take(&mut pending),
+                vis.visible().unwrap_or_default(),
+            )),
         }
     }
     let period = scroll_period(len as u64, def);
@@ -407,7 +436,7 @@ fn render_scroll(def: &AnimationDef, step: u64) -> String {
                 }
                 styled |= !pre.is_empty();
                 pre.iter().for_each(|t| out.push_str(t));
-                out.push(*c);
+                out.push_str(c);
             }
             None if wrap => out.push(' '),
             None => break,
@@ -451,10 +480,10 @@ fn colored_chars(toks: Vec<Tok>, color: impl Fn(usize, usize) -> Rgb) -> String 
     for t in toks {
         match t {
             Tok::Tag(s) => out.push_str(&s),
-            Tok::Ch(c) => {
+            vis => {
                 let col = color(i, len);
                 out.push_str(&tag(col));
-                out.push(c);
+                out.extend(vis.visible());
                 out.push_str(&close_tag(col));
                 i += 1;
             }
@@ -586,7 +615,7 @@ mod tests {
         tokenize(s)
             .into_iter()
             .filter_map(|t| match t {
-                Tok::Ch(c) => Some(c),
+                Tok::Ch(c) | Tok::Esc(c) => Some(c),
                 Tok::Tag(_) => None,
             })
             .collect()
