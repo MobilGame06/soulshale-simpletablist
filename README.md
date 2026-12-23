@@ -8,8 +8,9 @@ placeholders.
 It needs no other plugin. `soulshale-perms` (prefixes, suffixes, groups) and
 `soulshale-placeholders` (any placeholder provider) are optional.
 
-**Version 1.0.0** (see the [changelog](CHANGELOG.md)), built against Soulshale `0.1.0-beta.35`
-for Minecraft `26.4.1`. The plugin needs plugin API `1.0`.
+**Version 1.0.2** (see the [changelog](CHANGELOG.md)), built against Soulshale `0.1.0-beta.37`
+for Minecraft `26.4.1`. The plugin needs plugin API `1.0` and Soulshale beta.37 or newer: plugins
+built on the beta.37 SDK do not load on older servers.
 
 This is an independent project. It is not affiliated with or endorsed by the authors of the Spigot
 plugin Simple Tablist. The feature set was used as a guide for what a tab list plugin should do.

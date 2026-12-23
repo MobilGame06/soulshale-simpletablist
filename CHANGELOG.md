@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.2] - unreleased
+
+### Changed
+
+- Built against the Soulshale beta.37 SDK; needs beta.37 or newer.
+
 ## [1.0.1] - 2026-12-22
 
 ### Added
