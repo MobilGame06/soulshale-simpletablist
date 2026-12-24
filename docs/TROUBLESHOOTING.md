@@ -348,8 +348,9 @@ Cause: the host is older than the plugin expects and lacks a write (for example 
 `set_list_order`, `list_player` or entries). The plugin logs `<kind> is not supported by this server;
 skipped` once and stops trying that kind until the plugin is loaded again. The rest keeps working.
 
-Fix: update the server. The plugin was built against Soulshale `0.1.0-beta.35` for Minecraft
-`26.4.1` (plugin API 1.0). Other versions were not tested.
+Fix: update the server. The plugin was built against Soulshale `0.1.0-beta.38` for Minecraft
+`26.4.1` (plugin API 1.0) and needs beta.38 or newer; plugins built on the beta.38 SDK do not load
+on older servers. Other versions were not tested.
 
 ### 34. Umlauts or symbols are garbled
 
