@@ -8,7 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Built against the Soulshale beta.37 SDK; needs beta.37 or newer.
+- Built against the Soulshale beta.38 SDK; needs beta.38 or newer.
+
+### Added
+
+- Plugin list metadata (`soulshale-plugin.toml`) and an icon (`assets/icon.png`).
 
 ## [1.0.1] - 2026-12-22
 

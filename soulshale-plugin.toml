@@ -1,0 +1,8 @@
+#:schema https://soulshale.org/schemas/soulshale-plugin-1.json
+format = 1
+name = "Simple Tablist"
+description = "An animated tab list with header and footer, gradients, per-world and per-group tabs, and sorted, formatted names."
+authors = ["MobilGame06"]
+image = "assets/icon.png"
+category = "chat"
+website = "https://github.com/MobilGame06/soulshale-simpletablist"
